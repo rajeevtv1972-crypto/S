@@ -1,0 +1,450 @@
+//! Entry point: logging, preferences, the storage thread, multi-window
+//! `tao` event loop (normal + isolated Private Browsing windows) and
+//! zero-idle-CPU wakeup scheduling.
+
+// No console window on Windows release builds.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use skylume::app::{Browser, UserEvent};
+use skylume::config::{self, Config, Paths, Session};
+use skylume::favicons::{self, Fetcher, SharedFavicons};
+use skylume::launch::{self, Launch, LaunchRequest};
+use skylume::owner_only;
+use skylume::private_mode::{self, Ending};
+use skylume::storage::{self, StorageHandle, StorageThread};
+use skylume::update_install::{self, Helper};
+use skylume::{branding, platform};
+use tao::event::{ElementState, Event, MouseButton, WindowEvent};
+use skylume::webview::ViewError;
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::window::WindowId;
+
+fn init_logging() {
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+    use tracing_subscriber::prelude::*;
+    // `RUST_LOG=debug`, or per module: `RUST_LOG=info,skylume::storage=debug`.
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|spec| spec.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO));
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_target(false).with_filter(filter))
+        .init();
+}
+
+/// Forward native menu clicks into the event loop.
+fn install_menu_handler(proxy: EventLoopProxy<UserEvent>) {
+    let proxy = Mutex::new(proxy);
+    muda::MenuEvent::set_event_handler(Some(Arc::new(move |event: muda::MenuEvent| {
+        if let Ok(proxy) = proxy.lock() {
+            let _ = proxy.send_event(UserEvent::Menu(event.id.0));
+        }
+    })));
+}
+
+/// What normal windows share. The storage thread (SQLite + atomic file writes)
+/// starts with the first of them: a private launch never touches the disk.
+struct Profile {
+    paths: Paths,
+    proxy: EventLoopProxy<UserEvent>,
+    favicons: SharedFavicons,
+    storage: Option<StorageThread>,
+}
+
+impl Profile {
+    fn new(paths: Paths, proxy: EventLoopProxy<UserEvent>) -> Self {
+        Self { paths, proxy, favicons: favicons::shared_cache(), storage: None }
+    }
+
+    fn open_window(
+        &mut self,
+        target: &EventLoopWindowTarget<UserEvent>,
+        config: Config,
+        urls: &[String],
+    ) -> Result<Browser, ViewError> {
+        let mut session: Session = config::load_json_or_default(&self.paths.session_file());
+        if !config.performance.restore_tabs && !session.restart {
+            session = Session::default();
+        }
+        let storage = self
+            .storage
+            .get_or_insert_with(|| spawn_storage(&self.paths, self.favicons.clone(), self.proxy.clone()))
+            .handle
+            .clone();
+        let (proxy, paths) = (self.proxy.clone(), self.paths.clone());
+        Browser::new(target, proxy, paths, config, session, urls, storage, self.favicons.clone())
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(mut storage) = self.storage.take() {
+            storage.shutdown();
+        }
+    }
+}
+
+/// The favicon downloader is only started the first time an icon actually needs fetching.
+fn spawn_storage(paths: &Paths, favicons: SharedFavicons, proxy: EventLoopProxy<UserEvent>) -> StorageThread {
+    let fetch_handle: Arc<OnceLock<StorageHandle>> = Arc::new(OnceLock::new());
+    let storage_handle = Arc::clone(&fetch_handle);
+    let fetcher: Mutex<Option<Fetcher>> = Mutex::new(None);
+    let thread = storage::spawn(
+        paths.storage_file(),
+        favicons,
+        move |event| {
+            let _ = proxy.send_event(UserEvent::Storage(event));
+        },
+        move |origin, url| {
+            let Ok(mut slot) = fetcher.lock() else { return };
+            if slot.is_none() {
+                let Some(handle) = fetch_handle.get() else { return };
+                *slot = Some(favicons::spawn_fetcher(handle.clone()));
+            }
+            if let Some(f) = slot.as_ref() {
+                f.fetch(origin, url);
+            }
+        },
+    );
+    let _ = storage_handle.set(thread.handle.clone());
+    thread
+}
+
+/// Links go to the open normal window. A window is only created when there is none (or for private ones).
+fn open_request(
+    target: &EventLoopWindowTarget<UserEvent>,
+    profile: &mut Profile,
+    windows: &mut HashMap<WindowId, Browser>,
+    primary: &mut Option<WindowId>,
+    focused: &mut WindowId,
+    LaunchRequest { urls, private, activation }: LaunchRequest,
+) {
+    let normal = primary.filter(|id| windows.contains_key(id));
+    if !private
+        && let Some(b) = normal.and_then(|id| windows.get_mut(&id))
+    {
+        b.open_links(&urls);
+        b.raise(activation.as_deref());
+        return;
+    }
+    let saved_config = || config::load_config(&profile.paths.config_file());
+    let opened = if private {
+        let config = windows.get(&normal.unwrap_or(*focused)).map_or_else(saved_config, |b| b.config().clone());
+        Browser::new_private(target, profile.proxy.clone(), profile.paths.clone(), &config, &urls)
+    } else {
+        let config = saved_config();
+        profile.open_window(target, config, &urls)
+    };
+    match opened {
+        Ok(b) => {
+            if activation.is_some() {
+                b.raise(activation.as_deref());
+            }
+            let id = b.window_id();
+            *focused = id;
+            if !private {
+                *primary = Some(id);
+            }
+            windows.insert(id, b);
+        }
+        Err(e) => tracing::error!("could not open a window: {e}"),
+    }
+}
+
+fn main() {
+    if !branding::FROM_STORE
+        && let Some(plan) = update_install::helper_plan(std::env::args_os().skip(1))
+    {
+        update_install::run_helper(&plan);
+        return;
+    }
+    let dir = std::env::current_dir().unwrap_or_default();
+    let (command, unknown) = launch::parse_args(std::env::args_os().skip(1), &dir);
+    let mut request = match command {
+        launch::Command::Open(request) => request,
+        info => {
+            platform::attach_console();
+            let text = if info == launch::Command::Help {
+                launch::help_text(&launch::language())
+            } else {
+                launch::version_text()
+            };
+            println!("{text}");
+            return;
+        }
+    };
+
+    // Started again from its file, a copy from the Store could lose its package, and the profile with it.
+    let raised = if branding::FROM_STORE {
+        None
+    } else {
+        match platform::elevation::relaunch_as_person() {
+            Ok(true) => return,
+            Ok(false) => None,
+            Err(e) => Some(e),
+        }
+    };
+
+    // Read the hardware acceleration preference before anything else so the
+    // platform layer can adjust the process environment while still single-threaded.
+    let Some(paths) = Paths::resolve() else {
+        eprintln!("{}: could not determine the user configuration directory", branding::APP_NAME);
+        std::process::exit(1);
+    };
+    owner_only::protect_profile(&paths);
+    request.activation = platform::activation_token();
+    let mut instance = match launch::start(&paths.data_dir, &request) {
+        Launch::First(instance) => instance,
+        Launch::HandedOver => return,
+        Launch::NotResponding => {
+            eprintln!("{}: already running, but not responding", branding::APP_NAME);
+            std::process::exit(1);
+        }
+    };
+    let config = config::load_config(&paths.config_file());
+    if !branding::FROM_STORE
+        && !request.private
+        && let Some(update) = update_install::take_staged(&paths.data_dir, &config.updates, &request.urls)
+        && let Ok(helper) = update.start_helper()
+    {
+        // The helper opens the new version. It waits until this process has left the profile.
+        helper.go();
+        return;
+    }
+    platform::prepare_environment(config.performance.hardware_acceleration, &paths.data_dir);
+
+    init_logging();
+    tracing::info!("{} {} starting", branding::APP_NAME, branding::APP_VERSION);
+
+    if let Some(e) = raised {
+        tracing::warn!("still running as administrator: {e}");
+    }
+    if !unknown.is_empty() {
+        tracing::warn!("ignored arguments: {}", unknown.join(" "));
+    }
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    install_menu_handler(event_loop.create_proxy());
+    let launch_proxy = Mutex::new(event_loop.create_proxy());
+    instance.listen(move |request, handled| {
+        if let Ok(proxy) = launch_proxy.lock() {
+            let _ = proxy.send_event(UserEvent::Launch { request, handled });
+        }
+    });
+
+    let quit_proxy = event_loop.create_proxy();
+    platform::on_quit_signal(move || {
+        let _ = quit_proxy.send_event(UserEvent::Quit);
+    });
+
+    let mut profile = Profile::new(paths.clone(), event_loop.create_proxy());
+    let first_window = if request.private {
+        Browser::new_private(&event_loop, event_loop.create_proxy(), paths.clone(), &config, &request.urls)
+    } else {
+        profile.open_window(&event_loop, config.clone(), &request.urls)
+    };
+    let first_window = match first_window {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("{}: {e}", branding::APP_NAME);
+            profile.shutdown();
+            std::process::exit(1);
+        }
+    };
+
+    let mut windows: HashMap<WindowId, Browser> = HashMap::new();
+    let mut primary_window_id: Option<WindowId> = (!request.private).then_some(first_window.window_id());
+    let mut focused_window: WindowId = first_window.window_id();
+    windows.insert(first_window.window_id(), first_window);
+
+    // Off the cold-start path: private folders of a copy that crashed, and files that an older
+    // version left readable by other people of this computer.
+    let folders = paths.clone();
+    let _ = std::thread::Builder::new().name("private-cleanup".into()).spawn(move || {
+        owner_only::protect_files(&folders);
+        let cleaned = private_mode::cleanup_orphaned_profiles();
+        if cleaned > 0 {
+            tracing::info!("cleaned up {cleaned} orphaned private session folder(s)");
+        }
+    });
+
+    let close_window = |windows: &mut HashMap<WindowId, Browser>,
+                        primary: &mut Option<WindowId>,
+                        id: WindowId| {
+        if let Some(mut browser) = windows.remove(&id) {
+            browser.shutdown();
+            let private_profile = browser.take_private_profile();
+            // Drop all web views & WebContext BEFORE removing the ephemeral directory.
+            drop(browser);
+            if let Some(profile) = private_profile {
+                profile.cleanup_async();
+            }
+            if *primary == Some(id) {
+                *primary = None;
+            }
+        }
+    };
+
+    let mut restart: Option<Helper> = None;
+    let mut ending: Option<Ending> = None;
+
+    event_loop.run(move |event, target, control_flow| {
+        let mut quit = false;
+        let last_event = matches!(event, Event::LoopDestroyed);
+        match event {
+            // Every window is closed. A launch that comes now gets no answer: that copy opens a
+            // window of its own as soon as this one has left the profile.
+            _ if ending.is_some() => {}
+            Event::Opened { urls } => {
+                let urls = urls.into_iter().map(Into::into).collect();
+                let request = LaunchRequest { urls, ..Default::default() };
+                open_request(target, &mut profile, &mut windows, &mut primary_window_id, &mut focused_window, request);
+            }
+            Event::WindowEvent { window_id, event, .. } => match event {
+                WindowEvent::CloseRequested => {
+                    close_window(&mut windows, &mut primary_window_id, window_id);
+                }
+                WindowEvent::Focused(true) => {
+                    focused_window = window_id;
+                    if let Some(b) = windows.get_mut(&window_id) {
+                        b.on_window_focused();
+                    }
+                }
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    if let Some(b) = windows.get_mut(&window_id) {
+                        b.relayout();
+                    }
+                }
+                WindowEvent::CursorMoved { .. } => {
+                    if let Some(b) = windows.get_mut(&window_id) {
+                        b.on_pointer_moved();
+                    }
+                }
+                WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                    if let Some(b) = windows.get_mut(&window_id) {
+                        b.on_primary_button(state == ElementState::Pressed);
+                    }
+                }
+                _ => {}
+            },
+            Event::UserEvent(user_event) => match user_event {
+                UserEvent::OpenPrivateWindow { urls } => {
+                    let request = LaunchRequest { urls, private: true, activation: None };
+                    open_request(target, &mut profile, &mut windows, &mut primary_window_id, &mut focused_window, request);
+                }
+                UserEvent::Launch { request, handled } => {
+                    open_request(target, &mut profile, &mut windows, &mut primary_window_id, &mut focused_window, request);
+                    let _ = handled.send(());
+                }
+                UserEvent::Quit => quit = true,
+                UserEvent::Storage(ev) => {
+                    if let Some(id) = primary_window_id
+                        && let Some(b) = windows.get_mut(&id)
+                    {
+                        b.handle_user_event(UserEvent::Storage(ev));
+                    }
+                }
+                UserEvent::Menu(menu_id) => {
+                    if let Some(b) = windows.get_mut(&focused_window) {
+                        b.handle_user_event(UserEvent::Menu(menu_id));
+                    }
+                }
+                other => {
+                    if let Some(win_id) = event_window_id(&other)
+                        && let Some(b) = windows.get_mut(&win_id)
+                    {
+                        b.handle_user_event(other);
+                    }
+                }
+            },
+            // The system ends the program (Quit in the Dock, end of the session).
+            Event::LoopDestroyed => quit = true,
+            Event::MainEventsCleared => {
+                for b in windows.values_mut() {
+                    b.flush();
+                }
+            }
+            _ => {}
+        }
+
+        // An update is ready: close every window as if the person had, then let the helper work.
+        if let Some(helper) = windows.values_mut().find_map(Browser::take_restart) {
+            restart = Some(helper);
+            quit = true;
+        }
+        if quit {
+            let open: Vec<WindowId> = windows.keys().copied().collect();
+            for id in open {
+                close_window(&mut windows, &mut primary_window_id, id);
+            }
+        }
+        let exiting: Vec<WindowId> =
+            windows.iter().filter(|(_, b)| b.exit_requested()).map(|(&id, _)| id).collect();
+        for id in exiting {
+            close_window(&mut windows, &mut primary_window_id, id);
+        }
+
+        if windows.is_empty() {
+            let ending = ending.get_or_insert_with(|| {
+                profile.shutdown();
+                Ending::start()
+            });
+            if last_event {
+                ending.finish(platform::engine_ended);
+            }
+            let next = ending.step(platform::engine_ended);
+            platform::wake_at(next);
+            *control_flow = match next {
+                Some(when) => ControlFlow::WaitUntil(when),
+                None => {
+                    if let Some(helper) = restart.take() {
+                        helper.go();
+                    }
+                    ControlFlow::Exit
+                }
+            };
+            return;
+        }
+
+        let now = Instant::now();
+        let next_wake = windows.values_mut().filter_map(|b| b.tick(now)).min();
+        platform::wake_at(next_wake);
+        *control_flow = match next_wake {
+            Some(when) => ControlFlow::WaitUntil(when),
+            None => ControlFlow::Wait,
+        };
+    });
+}
+
+fn event_window_id(event: &UserEvent) -> Option<WindowId> {
+    match event {
+        UserEvent::Ipc { window, .. }
+        | UserEvent::TitleChanged { window, .. }
+        | UserEvent::PageLoad { window, .. }
+        | UserEvent::NewWindowRequested { window, .. }
+        | UserEvent::CrossNavigate { window, .. }
+        | UserEvent::Tab { window, .. }
+        | UserEvent::Script { window, .. }
+        | UserEvent::Download { window, .. }
+        | UserEvent::DataCleared { window, .. }
+        | UserEvent::KeyringAnswered { window, .. }
+        | UserEvent::UpdateChecked { window, .. }
+        | UserEvent::UpdateStep { window, .. }
+        | UserEvent::MigrationLoaded { window, .. }
+        | UserEvent::MigrationProgress { window, .. }
+        | UserEvent::MigrationPreview { window, .. }
+        | UserEvent::AdblockLoaded { window }
+        | UserEvent::AdblockUpdated { window, .. }
+        | UserEvent::DiagnosticsReady { window, .. }
+        | UserEvent::DeferredNavigationAbort { window, .. }
+        | UserEvent::WindowSignal { window, .. } => Some(*window),
+        UserEvent::Storage(_)
+        | UserEvent::Menu(_)
+        | UserEvent::OpenPrivateWindow { .. }
+        | UserEvent::Quit
+        | UserEvent::Launch { .. } => None,
+    }
+}

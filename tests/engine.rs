@@ -1,0 +1,539 @@
+//! What only the real engine of each system can answer, in a real window: scroll bars, colour
+//! scheme, failed loads, clipboard, page menu and the windows of sites. `cargo test` skips it; run
+//! it with `MB_ENGINE_TESTS=1 cargo test --test engine`. It uses the clipboard;
+//! `MB_KEEP_CLIPBOARD=1` leaves out what does.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use skylume::config::Paths;
+use skylume::loads::LoadSeq;
+use skylume::page_scripts::image_address_at;
+use skylume::platform::{
+    self, DownloadHooks, Engine, EngineOptions, EngineSwitches, PrivacyRequestPolicy, TabHooks, TabSignal, WebViewHost,
+    WindowThemeColors,
+};
+use tao::dpi::LogicalSize;
+use tao::event::{Event, StartCause};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::window::{Window, WindowBuilder};
+use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
+
+/// Taller than the window, with an image in its middle and no colour scheme of its own.
+const PAGE: &str = r#"<!doctype html><body style="margin:0;height:5000px">
+<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" style="position:fixed;left:25%;top:25%;width:50%;height:50%">
+<textarea style="position:fixed;left:0;top:0;width:20%;height:20%"></textarea>"#;
+const IMAGE: &str = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+const BAR_WIDTH: &str = "innerWidth - document.documentElement.clientWidth";
+const DARK: &str = "matchMedia('(prefers-color-scheme: dark)').matches";
+
+struct Step {
+    name: &'static str,
+    before: fn(&Window, &WebView),
+    script: String,
+    expected: String,
+}
+
+fn steps() -> Vec<Step> {
+    let step = |name, before: fn(&Window, &WebView), script: &str, expected: &str| Step {
+        name,
+        before,
+        script: script.to_string(),
+        expected: expected.to_string(),
+    };
+    let mut steps = vec![
+        step("pages see the dark theme", |_, _| {}, DARK, "true"),
+        step("and the light one as soon as it is chosen", |w, v| set_theme(w, v, false), DARK, "false"),
+        step("the image under the pointer is found", |_, _| {}, &image_address_at(0.5, 0.5), &format!("{IMAGE:?}")),
+        step("and nothing where there is none", |_, _| {}, &image_address_at(0.1, 0.1), "\"\""),
+        step("bars styled by the page keep their size", |_, v| style_bars(v), BAR_WIDTH, "20"),
+    ];
+    // On macOS it depends on the mouse and on a setting of the system.
+    if !cfg!(target_os = "macos") {
+        steps.insert(0, step("the scroll bar takes no room from the page", |_, _| {}, BAR_WIDTH, "0"));
+    }
+    steps
+}
+
+fn set_theme(window: &Window, view: &WebView, dark: bool) {
+    platform::apply_window_theme(window, WindowThemeColors { dark, ..Default::default() });
+    platform::set_page_theme(view, dark);
+}
+
+fn style_bars(view: &WebView) {
+    let page = format!("{PAGE}<style>::-webkit-scrollbar{{width:20px}}</style>");
+    view.load_html(&page).expect("the page loads");
+}
+
+/// What the engine told about a load, in order.
+type Told = Rc<RefCell<Vec<&'static str>>>;
+
+/// The hooks of a tab that only listens for failed loads.
+fn failure_hooks(told: Told, report: impl Fn(String) + 'static) -> TabHooks {
+    TabHooks {
+        signal: Rc::new(move |signal| match signal {
+            TabSignal::EngineErrorPage => told.borrow_mut().push("error page"),
+            TabSignal::NavigationFailed { code, .. } => {
+                told.borrow_mut().push("failed");
+                report(code);
+            }
+            _ => {}
+        }),
+        loads: LoadSeq::default(),
+        block: Rc::new(|_, _, _| Some(false)),
+        when_rules_ready: Rc::new(|answer| answer()),
+        filter_active: Rc::new(|_| false),
+        privacy_policy: Rc::new(PrivacyRequestPolicy::default),
+        text: Rc::new(str::to_string),
+        security_warnings: false,
+    }
+}
+
+fn engine_without_downloads(chrome: &WebView, profile: &Path) -> Engine {
+    let downloads = DownloadHooks {
+        start: Rc::new(|_, _| None),
+        start_at: Rc::new(|_, _| 0),
+        progress: Rc::new(|_, _, _| false),
+        finish: Rc::new(|_, _, _| {}),
+        by_url: Rc::new(|_| None),
+        ask_before_download: Rc::new(|| false),
+        folder: Rc::new(PathBuf::new),
+    };
+    Engine::new(chrome, &Paths::under(profile), downloads, Rc::new(|| None))
+}
+
+/// An address where nothing listens.
+fn closed_port() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    format!("http://{}/", listener.local_addr().expect("its address"))
+}
+
+fn main() {
+    if std::env::var_os("MB_ENGINE_TESTS").is_none() {
+        println!("engine: skipped, MB_ENGINE_TESTS is not set");
+        return;
+    }
+    platform::prepare_environment(true, std::path::Path::new(""));
+    let event_loop = EventLoopBuilder::<Option<String>>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let window =
+        WindowBuilder::new().with_inner_size(LogicalSize::new(800.0, 600.0)).build(&event_loop).expect("a window");
+    let host = WebViewHost::new(&window);
+    let profile = tempfile::tempdir().expect("a folder for the profile");
+    let mut context = WebContext::new(Some(profile.path().to_path_buf()));
+    let options = EngineOptions {
+        switches: EngineSwitches { hardware_acceleration: true, smart_screen: false, capture_videos: true },
+        is_chrome: false,
+        is_private: false,
+        dark_theme: true,
+        block_third_party_cookies: false,
+        block_webgl: false,
+        webrtc_ip_protection: false,
+        site_databases: true,
+    };
+    let loaded = proxy.clone();
+    let builder = platform::configure_builder(WebViewBuilder::new_with_web_context(&mut context), options)
+        .with_bounds(wry::Rect {
+            position: tao::dpi::LogicalPosition::new(0, 0).into(),
+            size: LogicalSize::new(800, 600).into(),
+        })
+        .with_html(PAGE)
+        // What a tab answers when a site opens a window with a size.
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Allow)
+        .with_on_page_load_handler(move |event, _| {
+            if matches!(event, wry::PageLoadEvent::Finished) {
+                let _ = loaded.send_event(None);
+            }
+        });
+    let view = host.build(&window, builder).expect("a web view");
+    platform::apply_window_theme(&window, WindowThemeColors::default());
+    // As in the browser: the engine first, the views of the tabs later.
+    let engine = engine_without_downloads(&view, profile.path());
+    let mut tab: Option<WebView> = None;
+    let told = Told::default();
+
+    let mut steps = steps().into_iter();
+    let mut current: Option<Step> = None;
+    let mut failed = 0;
+    let mut check = move |name: &str, got: &str, expected: &str| {
+        let ok = got == expected;
+        failed += i32::from(!ok);
+        println!(
+            "engine: {} - {name}{}",
+            if ok { "ok" } else { "FAILED" },
+            if ok { String::new() } else { format!(": got {got}, want {expected}") }
+        );
+        failed
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    event_loop.run(move |event, target, flow| {
+        let _alive = &profile;
+        match event {
+            Event::UserEvent(answer) => {
+                if tab.is_some() {
+                    let Some(code) = answer else { return };
+                    tab = None;
+                    // WebView2 has no status for a refused connection.
+                    let refused = if cfg!(windows) { "ERR_FAILED" } else { "ERR_CONNECTION_REFUSED" };
+                    check("a page that fails to load is reported", &code, refused);
+                    // The end of the failed load comes before its failure: without the error page in
+                    // front of it the browser took that end for a visit.
+                    if cfg!(windows) {
+                        let order = told.borrow().join(", ");
+                        check("and known as an error page before it ends", &order, "error page, finished, failed");
+                    }
+                    if std::env::var_os("MB_KEEP_CLIPBOARD").is_none() {
+                        clipboard(&window, &view, &mut check);
+                    }
+                    // On macOS sites get tabs instead.
+                    #[cfg(not(target_os = "macos"))]
+                    popup(&engine, &view, &mut check);
+                    #[cfg(windows)]
+                    two_windows(target, &mut check);
+                    #[cfg(not(windows))]
+                    let _ = target;
+                    *flow = ControlFlow::ExitWithCode(check("every step ran", "", "").min(1));
+                    return;
+                }
+                match (current.take(), answer) {
+                    // WebKit on macOS escapes the slashes of its answers.
+                    (Some(step), Some(answer)) => drop(check(step.name, &answer.replace("\\/", "/"), &step.expected)),
+                    // The page of a step has loaded: its answer comes later.
+                    (step @ Some(_), None) => {
+                        current = step;
+                        return;
+                    }
+                    (None, _) => {}
+                }
+                current = steps.next();
+                match &current {
+                    Some(step) => (step.before)(&window, &view),
+                    None => {
+                        let ends = Rc::clone(&told);
+                        let builder = WebViewBuilder::new_with_web_context(&mut context)
+                            .with_url(closed_port())
+                            .with_on_page_load_handler(move |event, _| {
+                                if matches!(event, wry::PageLoadEvent::Finished) {
+                                    ends.borrow_mut().push("finished");
+                                }
+                            });
+                        let failing = host
+                            .build(&window, platform::configure_builder(builder, options))
+                            .expect("the web view of a tab");
+                        let report = proxy.clone();
+                        let report = move |code| drop(report.send_event(Some(code)));
+                        engine.attach_tab(&failing, failure_hooks(Rc::clone(&told), report));
+                        tab = Some(failing);
+                        *flow = ControlFlow::WaitUntil(deadline);
+                        return;
+                    }
+                }
+                // Time for the change of the step to reach the page.
+                *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500));
+            }
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+                if let Some(step) = &current {
+                    let proxy = proxy.clone();
+                    let send = move |answer| drop(proxy.send_event(Some(answer)));
+                    view.evaluate_script_with_callback(&step.script, send).expect("the page runs scripts");
+                }
+                *flow = ControlFlow::WaitUntil(deadline);
+            }
+            _ if Instant::now() > deadline => {
+                check("the page answers", "nothing", "an answer");
+                *flow = ControlFlow::ExitWithCode(1);
+            }
+            Event::NewEvents(StartCause::Init) => *flow = ControlFlow::WaitUntil(deadline),
+            _ => {}
+        }
+    });
+}
+
+/// This program itself hands out the text there.
+#[cfg(target_os = "linux")]
+fn pasted() -> String {
+    gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).wait_for_text().unwrap_or_default().into()
+}
+
+/// The clipboard as another program sees it.
+#[cfg(not(target_os = "linux"))]
+fn pasted() -> String {
+    let (program, args): (_, &[&str]) = if cfg!(windows) {
+        ("powershell", &["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+    } else {
+        ("pbpaste", &[])
+    };
+    let output = std::process::Command::new(program).args(args).output().expect("the clipboard tool runs");
+    String::from_utf8_lossy(&output.stdout).trim_end().to_string()
+}
+
+fn clipboard(window: &Window, view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    assert!(platform::copy_text(window, "https://a.example/?a=1&b=2"));
+    check("copied text reaches other programs", &pasted(), "https://a.example/?a=1&b=2");
+    platform::clear_copied_text(window, "a password");
+    check("something copied later stays", &pasted(), "https://a.example/?a=1&b=2");
+    platform::clear_copied_text(window, "https://a.example/?a=1&b=2");
+    check("a password does not", &pasted(), "");
+    page_menu(window, view, check);
+}
+
+#[cfg(target_os = "linux")]
+fn page_menu(_: &Window, view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    file_input(view, check);
+}
+
+/// Let the engine work until `done`.
+#[cfg(target_os = "linux")]
+fn wait_for(longest: Duration, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + longest;
+    while !done() && Instant::now() < deadline {
+        gtk::main_iteration_do(false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(windows)]
+fn wait_for(longest: Duration, done: impl Fn() -> bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+
+    let limit = Instant::now() + longest;
+    while !done() && Instant::now() < limit {
+        let mut message = MSG::default();
+        // SAFETY: the usual message loop, on the thread of the window.
+        unsafe {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Only the active window may give its views the keyboard: that activates it.
+#[cfg(windows)]
+fn two_windows(
+    target: &tao::event_loop::EventLoopWindowTarget<Option<String>>,
+    check: &mut dyn FnMut(&str, &str, &str) -> i32,
+) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::{Foundation::HWND, UI::Input::KeyboardAndMouse::SetActiveWindow};
+
+    // Without a web view: its engine moves the focus on its own, a little later.
+    let plain =
+        || WindowBuilder::new().with_inner_size(LogicalSize::new(300.0, 200.0)).build(target).expect("a window");
+    let (first, second) = (plain(), plain());
+    let active = || format!("{} {}", platform::is_active(&first), platform::is_active(&second));
+    for (window, name, expected) in
+        [(&second, "a new window is the active one", "false true"), (&first, "until the other is again", "true false")]
+    {
+        // SAFETY: a live window of this thread.
+        let _ = unsafe { SetActiveWindow(HWND(window.hwnd() as _)) };
+        check(name, &active(), expected);
+    }
+}
+
+/// What a site does to open a window, for example to sign in.
+#[cfg(not(target_os = "macos"))]
+const OPEN_WINDOW: &str = "open('about:blank', 'popup', 'width=300,height=200')";
+
+/// It must not stay on the screen after the window of its page.
+#[cfg(target_os = "linux")]
+fn popup(engine: &Engine, _: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    use gtk::prelude::*;
+    use wry::WebViewBuilderExtUnix;
+
+    let windows = || gtk::Window::list_toplevels().iter().filter(|w| w.is_visible()).count();
+    let before = windows();
+    let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    window.set_default_size(800, 600);
+    let page = WebViewBuilder::new().with_html(PAGE).build_gtk(&window).expect("a web view");
+    engine.attach_tab(&page, failure_hooks(Told::default(), |_| {}));
+    window.show_all();
+    page.evaluate_script(OPEN_WINDOW).expect("the page runs scripts");
+    wait_for(Duration::from_secs(10), || windows() == before + 2);
+    check("a site opens a window of its own", &(windows() - before).to_string(), "2");
+    // As the browser does: the views first.
+    drop(page);
+    // SAFETY: nothing uses the window after this.
+    unsafe { window.destroy() };
+    wait_for(Duration::from_secs(5), || windows() == before);
+    check("and it closes with the window of its page", &(windows() - before).to_string(), "0");
+}
+
+#[cfg(windows)]
+fn popup(_: &Engine, view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    let closed = std::cell::Cell::new(0);
+    view.evaluate_script(OPEN_WINDOW).expect("the page runs scripts");
+    wait_for(Duration::from_secs(10), || {
+        closed.set(platform::close_popups(view));
+        closed.get() > 0
+    });
+    check("a site opens a window of its own", &closed.get().to_string(), "1");
+    if closed.get() == 0 {
+        return;
+    }
+    wait_for(Duration::from_secs(5), || platform::close_popups(view) == 0);
+    check("and it closes with the window of its page", &platform::close_popups(view).to_string(), "0");
+}
+
+/// Click a file input and answer its dialog. The page writes what it is told in its title.
+#[cfg(target_os = "linux")]
+fn file_input(view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    use gtk::prelude::*;
+    use webkit2gtk::WebViewExt;
+    use wry::WebViewExtUnix;
+
+    let wait = |done: &dyn Fn() -> bool| wait_for(Duration::from_secs(10), done);
+    fn dialogs() -> Vec<gtk::FileChooserDialog> {
+        let dialogs = gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast().ok());
+        dialogs.filter(|d: &gtk::FileChooserDialog| d.is_visible()).collect()
+    }
+
+    const INPUT: &str = r#"<!doctype html><title>-</title><input type="file" accept="image/png"
+        oncancel="document.title += ' cancel'" onchange="document.title += ' ' + this.files[0].name">"#;
+    platform::attach_file_inputs(view, std::rc::Rc::new(str::to_string));
+    let title = || view.webview().title().unwrap_or_default().to_string();
+    let click = || view.evaluate_script("document.querySelector('input').click()").expect("the page runs scripts");
+    let open = || {
+        click();
+        wait(&|| !dialogs().is_empty());
+        dialogs().pop().expect("a dialog for the files")
+    };
+    view.load_html(INPUT).expect("the page loads");
+    wait(&|| title() == "-");
+
+    let dialog = open();
+    let filters: Vec<_> = dialog.list_filters().iter().filter_map(|f| f.name()).collect();
+    check("a file input offers all files too", &filters.join(" "), "fileChooser.accepted fileChooser.all");
+    dialog.response(gtk::ResponseType::Cancel);
+    wait(&|| title() != "-");
+    check("the page hears that the dialog was cancelled", &title(), "- cancel");
+
+    let file = tempfile::Builder::new().prefix("a%20b").suffix(".png").tempfile().expect("a file to choose");
+    let name = file.path().file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let dialog = open();
+    dialog.set_filename(file.path());
+    wait(&|| dialog.filename().as_deref() == Some(file.path()));
+    dialog.response(gtk::ResponseType::Accept);
+    wait(&|| title() != "- cancel");
+    check("and gets the file that was chosen", &title(), &format!("- cancel {name}"));
+
+    open();
+    click();
+    wait_for(Duration::from_millis(500), || false);
+    check("a second click opens no other dialog", &dialogs().len().to_string(), "1");
+    view.load_html(PAGE).expect("the page loads");
+    wait(&|| dialogs().is_empty());
+    check("the dialog leaves with its page", &dialogs().len().to_string(), "0");
+}
+
+/// Right-click an image and choose "Copy image", then a field and choose "Paste".
+#[cfg(windows)]
+fn page_menu(window: &Window, view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use skylume::platform::{TabSignal, WebContextMenuInfo};
+    use webview2_com::{CallDevToolsProtocolMethodCompletedHandler, ExecuteScriptCompletedHandler};
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    use windows::Win32::System::Ole::CF_DIB;
+    use windows::core::{HSTRING, w};
+    use wry::WebViewExtWindows;
+
+    let wait = |done: &dyn Fn() -> bool| wait_for(Duration::from_secs(5), done);
+    let menu = Rc::new(RefCell::new(None));
+    let seen = Rc::clone(&menu);
+    platform::attach_page_menu(
+        view,
+        Rc::new(move |signal| {
+            if let TabSignal::ContextMenu(info) = signal {
+                *seen.borrow_mut() = Some(info);
+            }
+        }),
+    );
+    let right_click = |x: u32, y: u32| -> Option<WebContextMenuInfo> {
+        for kind in ["mousePressed", "mouseReleased"] {
+            let event = format!(r#"{{"type":"{kind}","button":"right","clickCount":1,"x":{x},"y":{y}}}"#);
+            let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+            // SAFETY: a live web view, on its thread.
+            unsafe {
+                view.webview().CallDevToolsProtocolMethod(w!("Input.dispatchMouseEvent"), &HSTRING::from(event), &done)
+            }
+            .expect("a click");
+        }
+        wait(&|| menu.borrow().is_some());
+        menu.take()
+    };
+    let info = right_click(300, 200);
+    check("the menu knows the image", info.as_ref().and_then(|i| i.image_url.as_deref()).unwrap_or("no image"), IMAGE);
+    check("and can copy it", &info.is_some_and(|i| i.can_copy_image).to_string(), "true");
+    platform::copy_image(view, IMAGE, "");
+    // SAFETY: no preconditions.
+    let copied = || unsafe { IsClipboardFormatAvailable(CF_DIB.0.into()) }.is_ok();
+    wait(&copied);
+    check("the image reaches the clipboard", &copied().to_string(), "true");
+
+    assert!(platform::copy_text(window, "pasted"));
+    let info = right_click(40, 30);
+    check("the menu knows a field", &info.is_some_and(|i| i.is_editable).to_string(), "true");
+    check("and can paste there", &platform::paste_from_menu(view).to_string(), "true");
+    let text = Rc::new(RefCell::new(String::new()));
+    let limit = Instant::now() + Duration::from_secs(5);
+    while text.borrow().as_str() != "\"pasted\"" && Instant::now() < limit {
+        let (answered, answer) = (Rc::new(Cell::new(false)), Rc::clone(&text));
+        let done = Rc::clone(&answered);
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |_, value| {
+            *answer.borrow_mut() = value;
+            done.set(true);
+            Ok(())
+        }));
+        // SAFETY: a live web view, on its thread.
+        unsafe { view.webview().ExecuteScript(w!("document.querySelector('textarea').value"), &handler) }
+            .expect("the page runs scripts");
+        wait(&|| answered.get());
+    }
+    check("the text reaches the page without a question", &text.borrow(), "\"pasted\"");
+}
+
+/// Open the menu of an image as AppKit does and choose "Copy image address".
+#[cfg(target_os = "macos")]
+fn page_menu(_: &Window, view: &WebView, check: &mut dyn FnMut(&str, &str, &str) -> i32) {
+    use objc2::{MainThreadOnly, msg_send};
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem};
+    use objc2_app_kit::{NSUserInterfaceItemIdentification, NSView};
+    use objc2_foundation::{NSDate, NSPoint, NSRunLoop, NSString};
+    use wry::WebViewExtMacOS;
+
+    platform::extend_page_menu(std::rc::Rc::new(str::to_string));
+    let view = view.webview();
+    let page: &NSView = &view;
+    let menu = NSMenu::new(view.mtm());
+    let copy_image = NSMenuItem::new(view.mtm());
+    copy_image.setIdentifier(Some(&NSString::from_str("WKMenuItemIdentifierCopyImage")));
+    menu.addItem(&copy_image);
+    let middle = NSPoint::new(page.bounds().size.width / 2.0, page.bounds().size.height / 2.0);
+    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::RightMouseDown,
+        page.convertPoint_toView(middle, None),
+        NSEventModifierFlags::empty(),
+        0.0,
+        0,
+        None,
+        0,
+        1,
+        1.0,
+    )
+    .expect("a mouse event");
+    // SAFETY: the method takes a menu and an event and returns nothing.
+    let _: () = unsafe { msg_send![&*view, willOpenMenu: &*menu, withEvent: &*event] };
+    let title = menu.itemAtIndex(1).map(|item| item.title().to_string()).unwrap_or_default();
+    check("the menu of an image offers its address", &title, "contextMenu.copyImageUrl");
+    if !title.is_empty() {
+        menu.performActionForItemAtIndex(1);
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(2.0));
+        check("and copies it", &pasted(), IMAGE);
+    }
+}

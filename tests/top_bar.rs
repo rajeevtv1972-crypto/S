@@ -1,0 +1,523 @@
+//! The real scripts of the top bar, run by WebKit's script engine against a stand-in page
+//! (`top_bar/dom.js`): no window and no display needed. The scripts are the same on every system.
+#![cfg(target_os = "linux")]
+
+use javascriptcore::{Context, ContextExt, ExceptionExt};
+
+/// Fields of `ui/chrome/index.html` with their `maxlength`, so the page and the tests agree.
+fn fields() -> String {
+    let html = include_str!("../ui/chrome/index.html");
+    ["address", "ntp-query"]
+        .map(|id| {
+            let tag = html.split(&format!("<input id=\"{id}\"")).nth(1).expect("the field exists");
+            let max = tag.split("maxlength=\"").nth(1).and_then(|t| t.split('"').next()).expect("it has a limit");
+            format!("\"{id}\":{max}")
+        })
+        .join(",")
+}
+
+/// Load the top bar and run `scenario`, which throws when something is wrong.
+fn run(scenario: &str) {
+    let context = Context::new();
+    let state = r#"
+        var ADDRESS = document.getElementById("address"), QUERY = document.getElementById("ntp-query");
+        // What Rust sends: the tab that shows, its address and what else a scenario needs.
+        function show(id, url, more) {
+            mb.update(Object.assign({
+                tabs: [], activeId: id, url: url, security: "none",
+                appearance: { layout: "standard" }, groups: [], pinnedTabGroups: [], bookmarksBar: [],
+                newTab: url ? null : { quickLinks: [], prefs: {}, notes: "" },
+            }, more));
+        }
+    "#;
+    let steps = [
+        ("fields", &*format!("var FIELDS = {{{}}};", fields())),
+        ("dom.js", include_str!("top_bar/dom.js")),
+        ("shortcuts.js", include_str!("../ui/shared/shortcuts.js")),
+        ("common.js", include_str!("../ui/shared/common.js")),
+        ("ntp.js", include_str!("../ui/chrome/ntp.js")),
+        ("app.js", include_str!("../ui/chrome/app.js")),
+        ("state", state),
+        ("scenario", scenario),
+    ];
+    for (name, code) in steps {
+        let _ = context.evaluate_with_source_uri(code, name, 1);
+        if let Some(e) = context.exception() {
+            let file = e.source_uri().unwrap_or_default();
+            panic!("{file}:{}: {}", e.line_number(), e.message().unwrap_or_default());
+        }
+    }
+}
+
+#[test]
+fn a_huge_paste_is_cut_before_the_engine_sees_it_and_is_never_sent() {
+    run(r#"
+        show(1, "https://a.example/");
+        ADDRESS.focus(); wait(1);
+        var megabyte = "word\r\n".repeat(200000);
+        paste(megabyte); wait(500);
+        same(ADDRESS.value.length <= 16384 && ADDRESS.value.length > 13000, true, "cut to the field's limit");
+        same(/[\r\n]/.test(ADDRESS.value), false, "one line");
+        same(messages("suggest").map(function (m) { return m.text; }), [], "nothing is searched");
+        same(sent.every(function (m) { return JSON.stringify(m).length < 9000; }), true, "no huge message while typing");
+        type("x"); wait(500);
+        same(messages("suggest").every(function (m) { return m.text === ""; }), true, "still nothing after one more key");
+        press("Enter"); fire(document.getElementById("omnibox"), "submit");
+        same(messages("navigate")[0].input.length > 13000, true, "Enter opens what the bar shows");
+    "#);
+}
+
+#[test]
+fn a_normal_paste_stays_with_the_engine_and_brings_suggestions() {
+    run(r#"
+        show(1, "https://a.example/");
+        ADDRESS.focus(); wait(1);
+        paste("rust lang"); wait(500);
+        same(ADDRESS.value, "rust lang", "pasted over the selected address");
+        same(messages("suggest").map(function (m) { return m.text; }), ["rust lang"], "searched once");
+    "#);
+}
+
+#[test]
+fn every_text_field_has_a_limit_except_long_text_areas() {
+    run(r#"
+        show(1, "");
+        QUERY.focus(); paste("é😀".repeat(400000));
+        same(QUERY.value.length <= 16384 && QUERY.value.length > 16000, true, "search box");
+        same(/[\ud800-\udbff]$/.test(QUERY.value), false, "never half an emoji");
+        var find = new Element("input"); find.focus(); paste("y".repeat(1000000));
+        same(find.value.length, 4096, "a field without a limit of its own");
+        same(find.maxLength, 4096, "and typing or dropping cannot pass it");
+        var rules = new Element("textarea"); rules.focus(); paste("z".repeat(1000000));
+        same(rules.value.length, 1000000, "lists of rules can be long");
+    "#);
+}
+
+#[test]
+fn the_login_detector_never_copies_huge_values() {
+    let script = skylume::autofill::build_login_detector_script("secret");
+    for costly in ["Listener(\"input\"", "Listener(\"paste\"", "Listener(\"change\"", "MutationObserver"] {
+        assert!(!script.contains(costly), "the detector must not run while a page's field changes: {costly}");
+    }
+    run(&format!(
+        r#"
+        webkit = {{ messageHandlers: {{ ipc: ipc }} }};
+        location = {{ protocol: "https:", origin: "https://a.example" }};
+        getComputedStyle = function () {{ return {{}}; }};
+        function field(type, value) {{
+            var el = new Element("input"); el.setAttribute("type", type); el._value = value; el.offsetWidth = 10;
+            el.closest = function () {{ return null; }};
+            return el;
+        }}
+        function submit(name, password) {{
+            var form = new Element("form"), fields = [field("text", name), field("password", password)];
+            form.querySelectorAll = function (q) {{ return q === "input" ? fields : q.includes("password") ? [fields[1]] : []; }};
+            sent.length = 0; now += 5000; fire(form, "submit", {{ isTrusted: true }}); wait(1000);
+            return messages("loginEvent").filter(function (m) {{ return m.kind === "submitted"; }})
+                .map(function (m) {{ return [m.username, m.password]; }});
+        }}
+        Date.now = function () {{ return now; }};
+        {script}
+        same(submit("ana", "pw"), [["ana", "pw"]], "a normal login");
+        same(submit("x".repeat(1000000), "pw"), [["", "pw"]], "a huge name is ignored");
+        same(submit("ana", "x".repeat(1000000)), [], "a huge password is no login");
+    "#
+    ));
+}
+
+const TWO: &str = r#"
+    var A = "https://a.example/", B = "https://b.example/page";
+    show(1, A); same(ADDRESS.value, "a.example", "the first tab");
+"#;
+
+#[test]
+fn the_bar_never_keeps_the_address_of_another_tab() {
+    run(&format!(
+        r#"{TWO}
+        // Tabs are changed and closed with the keyboard while the bar has the focus.
+        ADDRESS.focus(); wait(1); same(ADDRESS.selected, A, "the whole address, selected");
+        show(2, B); same([ADDRESS.value, ADDRESS.selected], ["b.example/page", ""], "the other tab, its page has the keyboard");
+        show(3, ""); same(ADDRESS.value, "", "a new tab is empty");
+        show(4, "about:blank"); same(ADDRESS.value, "", "so is a blank page");
+        // Rust asks for the focus of a new tab before it sends the tab.
+        show(2, B); mb.focusAddress(); show(5, ""); wait(500); same(ADDRESS.value, "", "new tab, bar focused");
+        // The page of the same tab changes after a click on it: the bar keeps its element focused.
+        show(2, B); ADDRESS.focus(); wait(1); leave(); show(2, A); same(ADDRESS.value, "a.example", "a link followed on the page");
+        wait(500); same(ADDRESS.value, "a.example", "and nothing late brings the old one back");
+        enter(); wait(1); same(ADDRESS.value, A, "back in the bar: the full address");
+        same(messages("saveDraft"), [], "nobody typed anything");
+    "#
+    ));
+}
+
+#[test]
+fn erased_text_does_not_leak_to_other_tabs() {
+    run(&format!(
+        r#"{TWO}
+        ADDRESS.focus(); wait(1); erase();
+        same(messages("saveDraft"), [{{ cmd: "saveDraft", id: 1, field: "omnibox", text: "" }}], "erased is a draft");
+        show(2, B); same(ADDRESS.value, "b.example/page", "the other tab shows its own address");
+        show(3, ""); same(ADDRESS.value, "", "and a new tab nothing");
+        show(1, A, {{ omniboxDraft: "" }}); same(ADDRESS.value, "", "still erased on the way back");
+        wait(500); same(ADDRESS.value, "", "for as long as it takes");
+    "#
+    ));
+}
+
+#[test]
+fn a_draft_belongs_to_its_tab_and_every_key_is_sent_at_once() {
+    run(&format!(
+        r#"{TWO}
+        ADDRESS.focus(); wait(1); type("rust");
+        same(messages("saveDraft").map(function (m) {{ return [m.id, m.text]; }}).pop(), [1, "rust"],
+            "Rust has the last character before anything can close the tab");
+        show(2, B); same(ADDRESS.value, "b.example/page", "not on the other tab");
+        show(1, A, {{ omniboxDraft: "rust" }}); same(ADDRESS.value, "rust", "back again");
+        ADDRESS.focus(); wait(1); type("y"); same(ADDRESS.value, "rusty", "typing goes on at the end");
+        show(1, A, {{ omniboxDraft: "rust" }}); same(ADDRESS.value, "rusty", "an older snapshot changes nothing");
+        leave(); wait(500); same(ADDRESS.value, "rusty", "looking at the page does not lose it");
+        // A tab opened again with Ctrl+Shift+T has another id.
+        show(9, B, {{ omniboxDraft: "half an add" }}); same(ADDRESS.value, "half an add", "opened again");
+        ADDRESS.focus(); wait(1);
+        same(messages("navigate"), [], "nothing opens by itself");
+        paste("z".repeat(9000)); same(messages("saveDraft").pop().text.length, 8192, "drafts are bounded");
+    "#
+    ));
+}
+
+#[test]
+fn enter_escape_and_a_real_navigation_end_the_draft() {
+    run(&format!(
+        r#"{TWO}
+        var form = document.getElementById("omnibox"), last = function () {{ return messages("saveDraft").pop().text; }};
+        ADDRESS.focus(); wait(1); type("b.example"); fire(form, "submit");
+        same([last(), messages("navigate").pop().input], [null, "b.example"], "Enter");
+        show(1, B); wait(500); same(ADDRESS.value, "b.example/page", "the new address");
+
+        ADDRESS.focus(); wait(1); type("x"); press("Escape");
+        same([last(), ADDRESS.value, messages("focusPage").length], [null, "b.example/page", 1], "Escape");
+
+        ADDRESS.focus(); wait(1); type("x"); leave();
+        mb.dropDraft(1, false); show(1, A); same(ADDRESS.value, "a.example", "a link on the page");
+        enter(); wait(1); type("half"); sent.length = 0;
+        mb.dropDraft(1, false); show(1, B); same(ADDRESS.value, "half", "a page that moves by itself while typing");
+        same(last(), "half", "and Rust gets the text back");
+        mb.dropDraft(1, true); show(1, A); same(ADDRESS.value, A, "Back or Forward");
+        mb.dropDraft(7, true); same(ADDRESS.value, A, "a late answer about another tab");
+    "#
+    ));
+}
+
+#[test]
+fn the_search_box_keeps_a_draft_for_each_tab() {
+    run(r#"
+        var last = function () { return messages("saveDraft").pop(); };
+        show(1, "");
+        fire(document.body, "keydown", { key: "k", ctrlKey: true, code: "KeyK" });
+        same(document.activeElement.id, "ntp-query", "Ctrl+K goes to the search box");
+        type("tea"); same(last(), { cmd: "saveDraft", id: 1, field: "search", text: "tea" }, "sent");
+        show(2, ""); same(QUERY.value, "", "another new tab");
+        show(1, "", { searchDraft: "tea" }); same(QUERY.value, "tea", "back");
+        show(3, "https://a.example/"); show(1, "", { searchDraft: "tea" }); same(QUERY.value, "tea", "after a page");
+        show(8, "", { searchDraft: "green tea" }); same(QUERY.value, "green tea", "opened again");
+        same(document.activeElement.id, "ntp-query", "ready to go on");
+        press("Escape"); same([QUERY.value, last().text], ["", null], "Escape");
+        type("milk"); fire(document.getElementById("ntp-search"), "submit");
+        same([QUERY.value, last().text, messages("navigate").pop().input], ["", null, "milk"], "Enter");
+    "#);
+}
+
+#[test]
+fn the_suggestion_list_follows_the_keyboard() {
+    run(&format!(
+        r#"{TWO}
+        var asked = function () {{ return messages("suggest").map(function (m) {{ return m.text; }}); }};
+        ADDRESS.focus(); wait(1); type("ca"); wait(100);
+        // Escape before the answer arrives: the list must not open afterwards.
+        press("Escape"); same(asked(), ["c", "ca", ""], "cancelled while it was on its way");
+
+        ADDRESS.focus(); wait(1); type("ca"); wait(100); mb.setSuggestions([{{ url: B }}, {{ url: A }}]);
+        press("ArrowDown"); same(ADDRESS.value, A, "the arrows show the address");
+        press("Escape"); same([ADDRESS.value, asked().pop()], ["ca", ""], "Escape closes the list, the text stays");
+        type("m"); wait(100); mb.setSuggestions([{{ url: B }}]); same(asked().pop(), "cam", "typing brings it back");
+
+        // A click on the page, or another window.
+        leave(); wait(500); same(asked().pop(), "", "no list without the keyboard");
+        enter(); wait(1); same([ADDRESS.value, ADDRESS.selected], ["cam", ""], "the text and the caret are still there");
+        type("era"); wait(100); same([ADDRESS.value, asked().pop()], ["camera", "camera"], "and the list opens again");
+        // The answer arrives when the page already has the keyboard.
+        sent.length = 0; leave(); mb.setSuggestions([{{ url: B }}]); same(asked(), [""], "a late list closes");
+
+        // Moving to a suggestion and leaving: the bar and Enter agree.
+        enter(); type("!"); wait(100); mb.setSuggestions([{{ url: B }}, {{ url: A }}]); press("ArrowDown");
+        mb.suggestionsClosed(); show(1, A); same(ADDRESS.value, A, "what was chosen stays");
+    "#
+    ));
+}
+
+/// What the storage knows, and Rust's answer to every question about it.
+const KNOWN: &str = r#"
+    var A = "https://a.example/", GITHUB = { text: "github.com", url: "https://github.com/" };
+    var KNOWN = ["github.com", "gitlab.example", "example.org/page"];
+    var bar = function () { return [ADDRESS.value, ADDRESS.selected]; };
+    var asks = function () { return messages("suggest"); };
+    var opened = function () { return (messages("navigate").pop() || {}).input; };
+    var drafts = function () { return messages("saveDraft").map(function (m) { return m.text; }); };
+    function answer() {
+        var ask = asks().pop();
+        var found = ask.inline && KNOWN.find(function (k) { return k !== ask.text && k.startsWith(ask.text.toLowerCase()); });
+        var rows = found ? [{ url: "https://" + found }] : [];
+        mb.setSuggestions(rows.concat([{ url: "https://search.example/?q=" + ask.text }, { url: "https://other.example/" }]),
+            found ? { text: ask.text + found.slice(ask.text.length), url: "https://" + found + "/" } : null, ask.text);
+    }
+    function enterKey() { if (!press("Enter").prevented) fire(document.getElementById("omnibox"), "submit"); }
+    show(1, A); ADDRESS.focus(); wait(1);
+"#;
+
+fn completes(scenario: &str) {
+    run(&format!("{KNOWN}{scenario}"));
+}
+
+#[test]
+fn a_known_address_is_completed_from_the_first_letter() {
+    completes(
+        r#"
+        type("g"); same(bar(), ["g", ""], "the letter shows at once"); same(asks().length, 1, "asked without a pause");
+        answer(); same(bar(), ["github.com", "ithub.com"], "the rest is selected");
+        type("i"); same(bar(), ["github.com", "thub.com"], "the next letter needs no answer: no flicker");
+        answer(); same(bar(), ["github.com", "thub.com"], "and the answer changes nothing");
+        type("tl"); same(bar(), ["gitl", ""], "another address");
+        answer(); same(bar(), ["gitlab.example", "ab.example"], "completed again");
+        show(1, A, { omniboxDraft: "gitl" }); same(bar(), ["gitlab.example", "ab.example"], "news of the tab leaves it alone");
+        enterKey(); same(opened(), "https://gitlab.example/", "Enter opens the completed address");
+        same(drafts().pop(), null, "and ends the draft");
+    "#,
+    );
+}
+
+#[test]
+fn an_answer_for_older_text_is_ignored() {
+    completes(
+        r#"
+        type("g"); answer(); type("i");
+        mb.setSuggestions([{ url: "https://gone.example/" }], { text: "gone.example", url: "https://gone.example/" }, "g");
+        same(bar(), ["github.com", "thub.com"], "the answer for g comes after gi");
+        type("x"); answer(); same(bar(), ["gix", ""], "nothing known"); enterKey(); same(opened(), "gix", "opens what was typed");
+    "#,
+    );
+}
+
+#[test]
+fn backspace_and_delete_erase_without_completing_again() {
+    completes(
+        r#"
+        type("git"); answer(); same(bar(), ["github.com", "hub.com"], "completed");
+        backspace(); same([bar(), asks().pop().inline], [["git", ""], false], "only the completed part goes");
+        answer(); same(bar(), ["git", ""], "and does not come back");
+        backspace(); answer(); same(bar(), ["gi", ""], "then the letters");
+        enterKey(); same(opened(), "gi", "Enter opens what the bar shows");
+        ADDRESS.focus(); wait(1); type("git"); answer(); backspace(); answer();
+        type("h"); answer(); same(bar(), ["github.com", "ub.com"], "a new letter completes again");
+        insert(ADDRESS, "", "deleteContentForward"); same(bar(), ["gith", ""], "Delete does the same");
+        type("u"); insert(ADDRESS, "", "historyUndo"); same(asks().pop().inline, false, "so does Undo");
+    "#,
+    );
+}
+
+#[test]
+fn the_draft_never_has_the_completed_part() {
+    completes(
+        r#"
+        type("git"); answer(); same(ADDRESS.value, "github.com", "completed");
+        same(drafts(), ["g", "gi", "git"], "only what was typed");
+        // Ctrl+T, then back; and Ctrl+Shift+T, which gives the tab another id.
+        show(2, "https://b.example/"); same(ADDRESS.value, "b.example", "nothing of the other tab");
+        show(1, A, { omniboxDraft: "git" }); same(bar(), ["git", ""], "typed text only");
+        show(9, A, { omniboxDraft: "git" }); same(bar(), ["git", ""], "opened again");
+        ADDRESS.focus(); wait(1); type("h"); answer(); same(ADDRESS.value, "github.com", "completes from there");
+        leave(); wait(500); same([ADDRESS.value, drafts().pop()], ["gith", "gith"], "leaving the bar keeps what was typed");
+    "#,
+    );
+}
+
+#[test]
+fn the_keyboard_accepts_walks_and_gives_up() {
+    completes(
+        r#"
+        ["ArrowRight", "End"].forEach(function (key) {
+            erase(); type("git"); answer();
+            same(press(key).prevented, true, key);
+            same([bar(), drafts().pop(), asks().pop().inline], [["github.com", ""], "github.com", false], key + " accepts");
+            type("/x"); same(ADDRESS.value, "github.com/x", "and typing goes on after it");
+        });
+        erase(); type("git"); answer(); press("Home"); same(drafts().pop(), "github.com", "moving the caret back accepts too");
+
+        erase(); type("git"); answer();
+        press("ArrowDown"); same(bar(), ["https://search.example/?q=git", ""], "down the list");
+        press("ArrowDown"); same(ADDRESS.value, "https://other.example/", "further");
+        press("ArrowDown"); same(bar(), ["github.com", "hub.com"], "around to the completed address");
+        press("ArrowUp"); same(ADDRESS.value, "https://other.example/", "and up");
+        enterKey(); same(opened(), "https://other.example/", "Enter opens the row");
+
+        ADDRESS.focus(); wait(1); type("git"); answer();
+        press("Escape"); same([bar(), asks().pop().text], [["git", ""], ""], "Escape: the text stays, the list and the rest go");
+        press("Escape"); same(drafts().pop(), null, "again: the address of the page");
+    "#,
+    );
+}
+
+#[test]
+fn accents_and_input_methods_are_never_interrupted() {
+    completes(
+        r#"
+        fire(ADDRESS, "compositionstart"); insert(ADDRESS, "g", "insertCompositionText");
+        same(asks().pop().inline, false, "still composing");
+        mb.setSuggestions([], GITHUB, "g"); same(bar(), ["g", ""], "the bar is left alone");
+        fire(ADDRESS, "compositionend"); same(asks().pop().inline, true, "done");
+        answer(); same(bar(), ["github.com", "ithub.com"], "now it completes");
+        fire(ADDRESS, "compositionstart"); press("ArrowRight"); same(ADDRESS.selected, "ithub.com", "keys belong to the input method");
+    "#,
+    );
+}
+
+#[test]
+fn pasted_text_is_never_completed() {
+    completes(
+        r#"
+        erase(); paste("git"); same(asks().pop().inline, false, "a short paste only gets suggestions"); answer();
+        same(bar(), ["git", ""], "as pasted");
+        erase(); sent.length = 0; paste("g".repeat(513)); wait(500);
+        same(asks(), [], "a long one is not even searched");
+        type("i"); same(asks(), [], "nor with one more letter");
+    "#,
+    );
+}
+
+#[test]
+fn a_letter_of_another_case_keeps_the_completed_address() {
+    completes(
+        r#"
+        type("G"); answer(); same(bar(), ["Github.com", "ithub.com"], "typed letters stay");
+        type("IT"); same(bar(), ["GIThub.com", "hub.com"], "in a host");
+        enterKey(); same(opened(), "https://github.com/", "the address is right");
+        ADDRESS.focus(); wait(1); type("example.org/p"); answer(); same(ADDRESS.value, "example.org/page", "a page");
+        backspace(); backspace(); type("P"); same(bar(), ["example.org/P", ""], "a path has its case");
+    "#,
+    );
+}
+
+#[test]
+fn leaving_the_new_tab_page_shows_the_bar_at_rest_at_once() {
+    run(r#"
+        show(1, ""); ADDRESS.focus(); wait(1);
+        show(2, "https://www.a.example/page");
+        same([ADDRESS.value, ADDRESS.selected], ["a.example/page", ""], "not selected, not the full address");
+        show(1, "", { omniboxDraft: "tea" }); ADDRESS.focus(); wait(300);
+        same([ADDRESS.value, document.activeElement.id], ["tea", "address"], "the new tab keeps the bar");
+    "#);
+}
+
+#[test]
+fn the_new_tab_page_says_when_it_covers_the_window() {
+    run(r#"
+        var shown = function () { return messages("newTabShown").map(function (m) { return m.id; }); };
+        var bar = document.getElementById("top"); bar.offsetHeight = 82;
+        window.innerHeight = 82;
+        show(1, "https://a.example/"); wait(100); same(shown(), [], "a site");
+        show(2, ""); wait(100); same(shown(), [], "the view still has the height of the bar");
+        window.innerHeight = 800; fire(window, "resize"); same(shown(), [], "not drawn yet");
+        wait(40); same(shown(), [2], "drawn");
+        show(2, ""); wait(100); same(shown(), [2], "once");
+        // Gone before it was drawn.
+        window.innerHeight = 82; show(3, ""); show(1, "https://a.example/");
+        window.innerHeight = 800; fire(window, "resize"); wait(100); same(shown(), [2], "another tab is active");
+        same("switching" in document.documentElement.dataset, false, "transitions are back");
+    "#);
+}
+
+#[test]
+fn no_tooltip_shows_over_an_open_panel() {
+    run(r#"
+        var star = document.getElementById("star"), downloads = document.getElementById("downloads");
+        var tab = { id: 1, title: "One", state: "active" }, list = document.getElementById("tabs");
+        function bar(active, card) {
+            show(1, "https://a.example/", { tabs: [tab], bookmarked: true, downloads: { visible: true, active: active, progress: null },
+                appearance: { layout: "standard", hoverCard: { enabled: card } } });
+        }
+        bar(0, false);
+        var label = downloads.title, starred = star.title;
+        same([!!label, !!starred, list.children[0].title], [true, true, "One"], "tooltips at rest");
+
+        mb.quietTips(true);
+        same([downloads.title, star.title, list.children[0].title], ["", "", ""], "a panel is open");
+        bar(2, false); same(downloads.title, "", "a new label waits too");
+        same(downloads.getAttribute("aria-label") !== label, true, "and screen readers get it");
+        mb.quietTips(true);
+        mb.quietTips(false);
+        same([downloads.title, star.title, list.children[0].title], [downloads.getAttribute("aria-label"), starred, "One"], "back");
+
+        // The preview card of a tab says it already.
+        bar(0, true); same([list.children[0].title, downloads.title], ["", label], "the tab has a card");
+        mb.quietTips(true); bar(0, false); mb.quietTips(false);
+        same(list.children[0].title, "One", "no card, a tooltip again");
+    "#);
+}
+
+#[test]
+fn a_tooltip_that_is_showing_gets_its_new_text() {
+    run(r#"
+        var pill = document.getElementById("sleep-indicator"), reload = document.getElementById("reload");
+        var layer = document.getElementById("tip-layer"), looks = [], at = 0;
+        Object.defineProperty(layer, "scrollTop", { get: function () { return at; }, set: function (y) { at = y; looks.push(y); } });
+        function bar(count, loading) {
+            show(1, "https://a.example/", { sleepingCount: count, memorySaver: true, loading: loading,
+                appearance: { layout: "standard", showMemoryIndicator: true } });
+        }
+        bar(0);
+        var none = pill.title; same([none !== "", looks], [true, []], "the pointer is somewhere else");
+        document.hovered = pill;
+        bar(0); same(looks, [], "the same text");
+        bar(1); same([pill.title !== none, looks], [true, [1]], "the engine looks again, once");
+        bar(1, true); same(looks, [1], "not for the label of something else");
+        bar(2, true); same(looks, [1, 0], "the layer goes back and forth");
+        document.hovered = reload; bar(2, false); same(looks, [1, 0], "a click on a button hides its tooltip for good");
+
+        // Under an open panel the label only waits.
+        document.hovered = pill; mb.quietTips(true); bar(1);
+        same([pill.title, pill.dataset.tip !== none, looks.length], ["", true, 2], "no tooltip above a panel");
+        bar(2); mb.quietTips(false); same([pill.title, looks.length], [none, 2], "it is back");
+    "#);
+}
+
+#[test]
+fn a_panel_is_prepared_when_the_pointer_rests_on_its_button() {
+    run(r#"
+        var button = document.getElementById("downloads");
+        var asked = function () { return messages("prepareOverlay").length; };
+        function bar(panel) {
+            show(1, "https://a.example/", { activePanel: panel, downloads: { visible: true, active: 0, progress: null } });
+        }
+        bar(null);
+        fire(button, "mouseenter"); wait(20); fire(button, "mouseleave"); wait(200);
+        same(asked(), 0, "the pointer only passed");
+        fire(button, "mouseenter"); wait(60); same(asked(), 1, "it rests");
+        wait(500); same(asked(), 1, "once");
+        fire(button, "mouseleave");
+        bar("downloads"); fire(button, "mouseenter"); wait(60); same(asked(), 1, "a panel is open already");
+        bar(null); fire(ADDRESS, "mousedown"); same(asked(), 2, "suggestions are next");
+    "#);
+}
+
+#[test]
+fn numbers_follow_the_forms_of_each_language() {
+    run(r#"
+        function texts(language) {
+            MB.setLocale({ tabs: { thingOne: "{count} thing", thingOther: "{count} things" } }, { language: language });
+            return [0, 1, 2].map(function (n) { return MB.plural("tabs.thing", n); }).concat(MB.percent(33.4));
+        }
+        same(texts("en"), ["0 things", "1 thing", "2 things", "33%"], "English");
+        same(texts("pt-BR"), ["0 things", "1 thing", "2 things", "33%"], "Portuguese");
+        same(texts("fr"), ["0 thing", "1 thing", "2 things", "33\u00a0%"], "French has one form for 0 and 1");
+        same(texts("ru"), ["0 things", "1 thing", "2 things", "33\u00a0%"], "Russian");
+    "#);
+}

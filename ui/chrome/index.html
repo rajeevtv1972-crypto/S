@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en" data-layout="standard" data-density="comfortable" data-corners="balanced">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/shared/tokens.css">
+  <link rel="stylesheet" href="/shared/motion.css">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/i18n.js"></script>
+  <script src="/shared/common.js"></script>
+  <script src="/shared/shortcuts.js"></script>
+  <script src="/ntp.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <!-- build.rs puts the ship and the icons of the default links here. -->
+  <svg hidden aria-hidden="true"><!-- marks --></svg>
+  <div id="top">
+    <header id="bar">
+      <div class="row" id="tab-row">
+        <div id="tabs" role="tablist"></div>
+        <button id="new-tab" class="icon-btn" type="button" data-i18n-title="chrome.newTab">
+          <svg class="icon" viewBox="0 0 16 16"><path d="M8 3.5v9M3.5 8h9"/></svg>
+          <span class="new-tab-label" data-i18n="chrome.newTab"></span>
+        </button>
+        <div class="spacer" id="tab-spacer"></div>
+        <div id="status-pills" class="status-pills">
+          <span id="private-badge" class="pill private-pill" data-i18n-title="chrome.privateBadgeTitle" hidden>
+            <svg class="icon" viewBox="0 0 16 16"><path d="M2 7.5h12M4.3 7.5 5.4 3.5h5.2l1.1 4M7.2 11.2h1.6"/><circle cx="5.2" cy="11.2" r="2"/><circle cx="10.8" cy="11.2" r="2"/></svg>
+            <span data-i18n="chrome.privateBadge"></span>
+          </span>
+          <div id="split-controls" class="pill split-pill" data-i18n-title="chrome.splitView" hidden>
+            <button id="split-swap" class="pill-btn" type="button" data-i18n-title="chrome.splitSwap">
+              <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13"/></svg>
+            </button>
+            <button id="split-close" class="pill-btn" type="button" data-i18n-title="chrome.splitClose">
+              <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg>
+            </button>
+          </div>
+          <span id="energy-indicator" class="pill energy-pill" data-i18n-title="chrome.energySaver" hidden>
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 3C7.5 3 4 6.2 4 11.2V13h1.8C10.8 13 13 9.5 13 3Z"/><path d="M4 13 9.2 7.8"/></svg>
+          </span>
+          <div id="update-pill" class="pill update-pill" hidden>
+            <span class="update-dot" aria-hidden="true"></span>
+            <button id="update-open" class="update-open" type="button"></button>
+            <button id="update-now" class="update-open" type="button" data-i18n="chrome.updateRestartNow" hidden></button>
+            <button id="update-later" class="update-open" type="button" data-i18n="chrome.updateLater" data-i18n-title="chrome.updateLaterTitle" hidden></button>
+            <button id="update-dismiss" class="pill-btn" type="button" data-i18n-title="chrome.dismissUpdate">
+              <svg class="icon" viewBox="0 0 16 16"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg>
+            </button>
+          </div>
+          <button id="sleep-indicator" class="pill" type="button" hidden>
+            <svg class="icon" viewBox="0 0 16 16"><path d="M13 9.6A5.5 5.5 0 0 1 6.4 3a5.5 5.5 0 1 0 6.6 6.6Z"/></svg>
+            <span id="sleep-count">0</span>
+            <span id="tip-layer" aria-hidden="true"><i></i></span>
+          </button>
+        </div>
+        <div id="window-controls" class="window-controls" hidden>
+          <button id="win-min" class="win-btn" type="button" data-i18n-title="chrome.minimize">
+            <svg class="win-icon" viewBox="0 0 12 12" aria-hidden="true"><path d="M1.5 6.5h9"/></svg>
+          </button>
+          <button id="win-max" class="win-btn" type="button" data-i18n-title="chrome.maximize">
+            <svg class="win-icon win-icon-max" viewBox="0 0 12 12" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="1"/></svg>
+            <svg class="win-icon win-icon-restore" viewBox="0 0 12 12" aria-hidden="true"><rect x="1.5" y="3.5" width="7" height="7" rx="1"/><path d="M3.5 3.5v-1a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1"/></svg>
+          </button>
+          <button id="win-close" class="win-btn win-close" type="button" data-i18n-title="chrome.closeWindow">
+            <svg class="win-icon" viewBox="0 0 12 12" aria-hidden="true"><path d="m1.5 1.5 9 9m0-9-9 9"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="row" id="tool-row">
+        <button id="sidebar-toggle" class="icon-btn" type="button" data-i18n-title="chrome.toggleSidebar" hidden>
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M6 3v10"/></svg>
+        </button>
+        <div class="nav" id="nav-group">
+          <button id="back" class="icon-btn" type="button" data-i18n-title="chrome.back" disabled>
+            <svg class="icon" viewBox="0 0 16 16"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
+          </button>
+          <button id="forward" class="icon-btn" type="button" data-i18n-title="chrome.forward" disabled>
+            <svg class="icon" viewBox="0 0 16 16"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg>
+          </button>
+          <button id="reload" class="icon-btn" type="button" data-i18n-title="chrome.reload">
+            <svg class="icon icon-reload" viewBox="0 0 16 16"><path d="M12.8 6.2A5 5 0 1 0 13 9"/><path d="M13 3v3.4H9.6"/></svg>
+            <svg class="icon icon-stop" viewBox="0 0 16 16"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg>
+          </button>
+          <button id="home" class="icon-btn" type="button" data-i18n-title="chrome.home" hidden>
+            <svg class="icon" viewBox="0 0 16 16"><path d="M3 7.2 8 3l5 4.2V13H9.6V9.8H6.4V13H3Z"/></svg>
+          </button>
+        </div>
+        <div class="spacer tool-spacer" id="tool-spacer-left"></div>
+        <form id="omnibox" autocomplete="off">
+          <span id="security" class="security" data-state="none">
+            <svg class="icon sec-lock" viewBox="0 0 16 16"><rect x="4" y="7.2" width="8" height="6" rx="1.4"/><path d="M5.8 7.2V5.6a2.2 2.2 0 0 1 4.4 0v1.6"/></svg>
+            <svg class="icon sec-warn" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 5.2v3.3M8 10.8v.01"/></svg>
+            <svg class="icon sec-search" viewBox="0 0 16 16"><circle cx="7.2" cy="7.2" r="4.2"/><path d="m10.4 10.4 3 3"/></svg>
+          </span>
+          <input id="address" type="text" data-address maxlength="16384" spellcheck="false" autocapitalize="off" autocorrect="off"
+                 data-i18n-placeholder="chrome.addressPlaceholder">
+          <button id="zoom" class="omni-btn" type="button" hidden></button>
+          <button id="pw-key" class="omni-btn" type="button" data-i18n-title="chrome.keyPasswordTitle" hidden>
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="5.4" cy="8" r="2.6"/><path d="M8 8h5.5M11.5 8v2.2M13.5 8v1.6"/></svg>
+          </button>
+          <button id="shield" class="omni-btn" type="button" hidden>
+            <svg class="icon" viewBox="0 0 16 16"><path d="M8 2.3 3.3 4.1v3.6c0 3 2 5.2 4.7 6 2.7-.8 4.7-3 4.7-6V4.1Z"/><path class="shield-off" d="m2.5 2.5 11 11"/></svg>
+            <span id="shield-count"></span>
+          </button>
+          <button id="star" class="omni-btn" type="button" disabled>
+            <svg class="icon" viewBox="0 0 16 16"><path d="m8 2.6 1.6 3.4 3.7.4-2.8 2.5.8 3.7L8 10.7l-3.3 1.9.8-3.7-2.8-2.5 3.7-.4Z"/></svg>
+          </button>
+        </form>
+        <div class="spacer tool-spacer" id="tool-spacer-right"></div>
+        <button id="tab-search" class="icon-btn" type="button" data-i18n-title="chrome.tabSearch">
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="2"/><path d="M5.5 7.2 8 9.7l2.5-2.5"/></svg>
+        </button>
+        <button id="downloads" class="icon-btn" type="button" data-i18n-title="chrome.downloads" hidden>
+          <svg class="icon" viewBox="0 0 16 16"><path d="M8 3v7M5 7.4 8 10.4l3-3M3.5 12.8h9"/></svg>
+          <svg class="ring" viewBox="0 0 22 22" aria-hidden="true"><circle class="ring-track" cx="11" cy="11" r="10"/><circle class="ring-fill" cx="11" cy="11" r="10"/></svg>
+        </button>
+        <button id="new-private" class="icon-btn" type="button" data-i18n-title="chrome.newPrivateWindow">
+          <svg class="icon" viewBox="0 0 16 16"><path d="M2 7.5h12M4.3 7.5 5.4 3.5h5.2l1.1 4M7.2 11.2h1.6"/><circle cx="5.2" cy="11.2" r="2"/><circle cx="10.8" cy="11.2" r="2"/></svg>
+        </button>
+        <button id="stats-btn" class="icon-btn" type="button" data-i18n-title="chrome.menuStats">
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13h10M4.8 13V8.5M8 13V5M11.2 13V6.8"/></svg>
+        </button>
+        <button id="settings" class="icon-btn" type="button" data-i18n-title="chrome.settings">
+          <svg class="icon" viewBox="0 0 16 16"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/></svg>
+        </button>
+      </div>
+    </header>
+    <nav id="bookmarks-bar" hidden></nav>
+    <div id="progress" aria-hidden="true"><div id="progress-fill"></div></div>
+  </div>
+  <div id="split-drop-cue" class="split-drop-cue" aria-hidden="true" hidden>
+    <span data-i18n="chrome.splitDropHint"></span>
+  </div>
+
+  <!-- Vertical tab rail (only visible in sidebar-left / sidebar-right layouts). -->
+  <aside id="sidebar" hidden>
+    <div id="sidebar-scroll"></div>
+    <div id="sidebar-footer"></div>
+    <div id="sidebar-resizer" role="separator" aria-orientation="vertical" aria-hidden="true"></div>
+  </aside>
+
+  <!-- New Tab page: drawn here so a New Tab needs no web view of its own. -->
+  <main id="ntp" hidden>
+    <div id="ntp-bg" aria-hidden="true">
+      <!-- A single still scene shared by all normal new tabs. The waterline
+           is at 80%. Mirror the ridges to keep both shores in register. -->
+      <div class="ntp-scene">
+        <div class="ntp-moon"></div>
+        <svg viewBox="0 0 1600 1000" preserveAspectRatio="none" focusable="false">
+          <defs>
+            <linearGradient id="lake" x2="0" y2="1">
+              <stop stop-color="#7b9dc7"/>
+              <stop offset=".1" stop-color="#4e6b9b"/>
+              <stop offset=".46" stop-color="#253c66"/>
+              <stop offset="1" stop-color="#0b1526"/>
+            </linearGradient>
+            <linearGradient id="crest" x2=".2" y2="1">
+              <stop stop-color="#334f7b"/>
+              <stop offset="1" stop-color="#233964"/>
+            </linearGradient>
+            <linearGradient id="shore" x2="0" y2="1">
+              <stop stop-color="#14284a"/>
+              <stop offset=".95" stop-color="#101e34"/>
+            </linearGradient>
+            <linearGradient id="moonlight" x2="0" y2="1">
+              <stop stop-color="#ffefdc" stop-opacity=".72"/>
+              <stop offset="1" stop-color="#bbd8ff" stop-opacity="0"/>
+            </linearGradient>
+            <radialGradient id="sparkle">
+              <stop stop-color="#ffe2cc" stop-opacity=".5"/>
+              <stop offset="1" stop-color="#ffc6d0" stop-opacity="0"/>
+            </radialGradient>
+          </defs>
+          <g stroke="#d9eaff" stroke-linecap="round" fill="none">
+            <path opacity=".42" stroke-width="2" d="M40 94h.1 M172 251h.1 M226 124h.1 M306 344h.1 M468 45h.1 M585 164h.1 M683 86h.1 M897 135h.1 M962 90h.1 M1237 88h.1 M1355 281h.1 M1570 203h.1 M1507 476h.1 M192 432h.1 M56 313h.1 M1256 494h.1 M1440 171h.1 M1364 417h.1 M1072 211h.1"/>
+            <path opacity=".8" stroke-width="3" d="M135 167h.1 M361 123h.1 M254 378h.1 M1147 150h.1 M1263 268h.1 M1466 93h.1 M1524 356h.1 M98 464h.1"/>
+            <path opacity=".45" d="M356 123h10 M361 117v12 M1258 268h10 M1263 262v12"/>
+          </g>
+          <rect y="800" width="1600" height="200" fill="url(#lake)"/>
+          <ellipse cx="1056" cy="800" rx="325" ry="115" fill="url(#sparkle)"/>
+          <g id="ntp-ridges">
+            <path fill="#6e87ae" opacity=".72" d="M0 708 180 658 276 664 349 621 389 635 438 600 512 671 560 689 587 678 627 706 668 714 711 743 760 739 819 764 848 749 912 744 960 770 995 756 1034 771 1066 759 1098 769 1137 736 1163 728 1218 690 1264 714 1326 648 1380 674 1466 595 1600 624V800H0Z"/>
+            <path fill="#486590" d="M0 612 92 587 130 598 180 554 219 590 262 581 300 604 338 642 366 635 429 682 473 675 549 727 605 739 634 726 720 759 754 757 826 789 897 783 944 799H0Z"/>
+            <path fill="url(#crest)" d="M0 594 84 528 130 546 175 504 195 527 223 543 253 594 296 629 318 628 354 674 390 687 419 707 441 698 526 733 595 749 626 765 680 768 734 790 804 800H0ZM1092 800 1124 787 1173 782 1201 757 1240 751 1295 714 1317 716 1362 659 1397 655 1451 586 1486 610 1547 570 1600 594V800Z"/>
+            <path fill="#a2c7ee" opacity=".24" d="M175 504 195 527 223 543 253 594 296 629 241 599 216 565 211 580 189 544 176 537 153 556ZM1451 586 1441 627 1432 623 1397 655ZM84 528 130 546 108 555Z"/>
+            <path fill="url(#shore)" d="M0 632 83 649 106 665 162 682 187 708 282 738 349 741 443 775 484 775 580 800H0ZM1195 800 1240 788 1287 769 1310 775 1342 759 1435 741 1486 705 1550 689 1600 660V800Z"/>
+            <path fill="#0b192e" d="M0 718 67 739 106 758 170 769 214 782 385 800H0ZM1329 800 1432 777 1532 773 1600 754V800Z"/>
+          </g>
+          <use href="#ntp-ridges" transform="translate(0 1376) scale(1 -.72)" opacity=".64"/>
+          <path fill="url(#moonlight)" d="M1020 801H1092L1130 967H976Z" opacity=".18"/>
+          <path fill="none" stroke="url(#moonlight)" stroke-width="2.5" stroke-linecap="round" d="M1025 803h64 M1032 808h40 M1046 813h54 M1017 819h50 M1049 825h40 M1080 831h25 M1022 834h54 M1009 839h24 M1053 842h28 M1034 849h60 M1004 857h64 M1078 857h28 M1037 868h37 M1061 875h55 M1019 883h62 M991 892h37 M1045 895h62 M1029 908h47 M1076 922h39 M975 940h66 M1056 949h76 M1025 972h62"/>
+          <path fill="none" stroke="#b6d9ff" opacity=".2" stroke-width="1.5" d="M83 806h208 M410 815h143 M325 823h90 M480 833h66 M289 848h86 M598 826h106 M825 817h107 M774 841h59 M660 855h77 M853 878h109 M453 877h151 M110 902h118 M318 941h150 M785 927h68 M1136 821h136 M1216 830h204 M1297 846h73 M1477 854h95 M1185 883h96 M1267 907h137 M1181 945h61 M544 976h136"/>
+        </svg>
+      </div>
+    </div>
+    <div id="ntp-dim" aria-hidden="true"></div>
+    <div class="ntp-inner" id="ntp-inner">
+      <div class="ntp-clock" id="ntp-clock" hidden></div>
+      <div class="ntp-greeting" id="ntp-greeting" hidden></div>
+      <h1 class="wordmark" id="wordmark">
+        <svg class="wordmark-logo" aria-hidden="true"><use href="#ship-mark"/></svg>
+        <span id="wordmark-text"></span>
+        <span id="wordmark-version" class="wordmark-version" hidden></span>
+      </h1>
+      <form class="search" id="ntp-search" autocomplete="off" role="search">
+        <svg class="icon search-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.2"/><path d="m10.4 10.4 3 3"/></svg>
+        <input id="ntp-query" type="text" data-address maxlength="16384" spellcheck="false" data-i18n-placeholder="newtab.searchPlaceholder">
+        <button type="button" id="ntp-clear" class="ntp-clear" data-i18n-title="newtab.clearSearch" hidden>
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg>
+        </button>
+        <button type="button" id="ntp-kbd" class="ntp-kbd" tabindex="-1"></button>
+        <button type="submit" id="ntp-submit" class="ntp-submit" data-i18n-title="chrome.search" hidden>
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8h11m-5-5 5 5-5 5"/></svg>
+        </button>
+      </form>
+      <div class="links-header" id="links-header">
+        <span id="quick-links-label" data-i18n="newtab.quickLinks"></span>
+        <button class="ghost-btn" id="edit-links" type="button" data-i18n="newtab.edit"></button>
+      </div>
+      <nav class="links" id="links" aria-labelledby="quick-links-label"></nav>
+    </div>
+
+    <div id="ntp-corner-zone" class="ntp-corner-zone">
+      <button id="ntp-customize-btn" class="ntp-customize-btn" type="button" data-i18n-title="newtab.customize" aria-expanded="false">
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h6.8M11.7 5h1.8M2.5 11h1.8M6.7 11h6.8"/><circle cx="10.5" cy="5" r="1.4"/><circle cx="5.5" cy="11" r="1.4"/></svg>
+      </button>
+    </div>
+  </main>
+</body>
+</html>

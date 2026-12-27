@@ -1,0 +1,908 @@
+//! macOS: WKWebView.
+//!
+//! Engine features used natively:
+//! * **Window appearance**: `NSWindow` appearance switches dynamically between
+//!   `NSAppearanceNameDarkAqua` and `NSAppearanceNameAqua` when the theme
+//!   changes.
+//! * **Content blocker**: the active rules are converted to WebKit's JSON
+//!   format (`adblock::NativeFilter`), compiled and cached lazily via
+//!   `WKContentRuleListStore::defaultStore()`, and attached/detached on each
+//!   tab's `WKUserContentController` (respecting per-site pauses).
+//! * **Private windows**: `with_incognito(true)` uses a non-persistent
+//!   `WKWebsiteDataStore`.
+//! * **Page menu**: WebKit's own, plus "Copy image address", which only its GTK port has.
+//! * Popups open as tabs and downloads use wry's portable handlers; mute and
+//!   audio state need private WebKit API and are not available.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use block2::RcBlock;
+use dispatch2::DispatchQueue;
+use objc2::ffi::class_addMethod;
+use objc2::rc::{Retained, Weak};
+use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+use objc2::{ClassType, MainThreadMarker, MainThreadOnly, msg_send, sel};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSMenu,
+    NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSSavePanel,
+    NSUserInterfaceItemIdentification, NSWindow,
+};
+use objc2_core_foundation::{CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes};
+use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKUserContentController, WKWebView};
+use tao::dpi::LogicalPosition;
+use tao::platform::macos::{WindowBuilderExtMacOS, WindowExtMacOS};
+use tao::window::{Window, WindowBuilder};
+use wry::{WebView, WebViewBuilder, WebViewExtMacOS, WryWebView};
+
+use super::{
+    ClearKinds, DownloadHooks, EngineOptions, NativeFilterFn, PrivacyRequestPolicy, TabHooks, TabSignal,
+    TitlebarMetrics, WindowEventSignal, WindowThemeColors,
+};
+use crate::adblock::NativeFilter;
+use crate::config::Paths;
+use crate::energy::PowerStatus;
+
+pub const NATIVE_POPUPS: bool = false;
+pub const NATIVE_DOWNLOADS: bool = false;
+/// Without a handler, wry gives the camera and the microphone to any site.
+pub const NATIVE_PERMISSIONS: bool = false;
+/// Whether the engine has to be told that the window is minimized.
+pub const DRAWS_WHEN_MINIMIZED: bool = false;
+/// Child NSViews cannot be re-ordered through wry; the overlay is recreated
+/// instead when a newer tab view covers it.
+pub const CAN_RAISE: bool = false;
+/// Whether a view shows an empty area until its page, hidden and maybe suspended, draws again.
+pub const SHOWS_BEFORE_DRAWING: bool = false;
+pub const NEW_VIEW_MIXES_KEYS: bool = false;
+/// WKWebView cannot open `view-source:` addresses.
+pub const VIEW_SOURCE: bool = false;
+/// Ads and trackers are blocked natively through `WKContentRuleListStore`.
+pub const CONTENT_BLOCKING: bool = true;
+/// WebKit does not report individual blocked subresources; count via probe.
+pub const BLOCK_COUNT_PROBE: bool = true;
+/// macOS uses native traffic lights rather than custom window control buttons.
+pub const CUSTOM_WINDOW_CONTROLS: bool = false;
+/// Left titlebar padding reserved for the native macOS traffic lights (px).
+pub const MACOS_TRAFFIC_LIGHTS_PAD: u32 = 72;
+
+pub struct WebViewHost;
+
+impl WebViewHost {
+    pub fn new(_window: &Window) -> Self {
+        Self
+    }
+
+    pub fn build<'a>(&'a self, window: &'a Window, builder: WebViewBuilder<'a>) -> wry::Result<WebView> {
+        builder.build_as_child(window)
+    }
+}
+
+pub fn prepare_environment(_hardware_acceleration: bool, _data_dir: &Path) {}
+
+/// Two copies of the engine can share a profile here.
+pub fn is_profile_busy(_error: &wry::Error) -> bool {
+    false
+}
+
+/// Quit in the Dock and the end of the session arrive as `Event::LoopDestroyed`.
+pub fn on_quit_signal(_quit: impl Fn() + 'static) {}
+
+/// Not known, and not needed: a private window keeps its data in memory.
+pub fn engine_ended(_waited: Duration) -> Option<bool> {
+    None
+}
+
+/// Parts of a file that were never written cost nothing here.
+pub fn allow_holes(_file: &std::fs::File) {}
+
+/// The event loop already comes back on time.
+pub fn wake_at(_when: Option<Instant>) {}
+
+/// Text printed by the command line already reaches the terminal.
+pub fn attach_console() {}
+
+/// macOS needs no proof to bring the window to the front.
+pub fn activation_token() -> Option<String> {
+    None
+}
+
+pub fn raise_window(window: &Window, _activation: Option<&str>) {
+    window.set_minimized(false);
+    window.set_focus();
+}
+
+/// Configure an integrated transparent titlebar with native traffic lights.
+pub fn configure_window_builder(wb: WindowBuilder) -> WindowBuilder {
+    wb.with_titlebar_transparent(true).with_fullsize_content_view(true).with_title_hidden(true)
+}
+
+/// Shortcuts to leave a page, answered before the page sees the key: one that is stuck in a script
+/// can't. The others go through the page (`ui/shared/shortcuts.js`).
+fn shortcut_for(event: &NSEvent) -> Option<&'static str> {
+    // Positions of the keys, the same on every layout.
+    const TAB: u16 = 48;
+    const PAGE_UP: u16 = 116;
+    const PAGE_DOWN: u16 = 121;
+    let held = event.modifierFlags();
+    let has = |flag| held.contains(flag);
+    let shift = has(NSEventModifierFlags::Shift);
+    if has(NSEventModifierFlags::Option) {
+        return None;
+    }
+    match (has(NSEventModifierFlags::Control), has(NSEventModifierFlags::Command)) {
+        (true, false) => match event.keyCode() {
+            TAB => Some(if shift { "previous-tab" } else { "next-tab" }),
+            PAGE_DOWN if !shift => Some("next-tab"),
+            PAGE_UP if !shift => Some("previous-tab"),
+            _ => None,
+        },
+        (false, true) if !shift => {
+            let letter = event.charactersIgnoringModifiers()?.to_string();
+            letter.eq_ignore_ascii_case("w").then_some("close-tab")
+        }
+        _ => None,
+    }
+}
+
+/// Watches the keys of the window for the shortcuts that must always work, and when it is used.
+/// Window activation and zoom come through tao events.
+pub fn install_window_hooks(window: &Window, proxy_cb: Rc<dyn Fn(WindowEventSignal)>) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let ptr = window.ns_window() as *const NSWindow;
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ns_window()` is the live `NSWindow` owned by tao on the main thread.
+    let ours = Weak::new(unsafe { &*ptr });
+    let on_key = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: AppKit passes a live event for the duration of the block.
+        let key = unsafe { event.as_ref() };
+        let here = ours.load().is_some_and(|w| key.window(mtm).is_some_and(|of| std::ptr::eq(&*of, &*w)));
+        if here {
+            super::note_input();
+        }
+        match shortcut_for(key).filter(|_| here) {
+            Some(action) => {
+                proxy_cb(WindowEventSignal::Shortcut(action.to_string()));
+                std::ptr::null_mut() // nobody else gets the key
+            }
+            None => event.as_ptr(),
+        }
+    });
+    let on_mouse = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+        super::note_input();
+        event.as_ptr()
+    });
+    let clicks = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+    let mouse = clicks | NSEventMask::ScrollWheel;
+    // SAFETY: the block returns the event it got.
+    let _ = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mouse, &on_mouse) };
+    // SAFETY: the block returns the event it got, or null. It stays for the life of the program and
+    // does nothing once the window is gone.
+    let _ = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &on_key) };
+}
+
+/// No-op on macOS (titlebar dragging uses native AppKit hit-testing / drag).
+pub fn set_titlebar_metrics(_window: &Window, _metrics: TitlebarMetrics) {}
+
+pub fn minimize_window(window: &Window) {
+    window.set_minimized(true);
+}
+
+pub fn toggle_maximize_window(window: &Window) -> bool {
+    let next = !window.is_maximized();
+    window.set_maximized(next);
+    next
+}
+
+pub fn close_window(window: &Window) {
+    let ptr = window.ns_window() as *const NSWindow;
+    if !ptr.is_null() {
+        // SAFETY: `ns_window()` is the live `NSWindow` owned by tao on the main thread.
+        let ns_window = unsafe { &*ptr };
+        ns_window.performClose(None);
+    }
+}
+
+pub fn start_drag_window(window: &Window) {
+    let _ = window.drag_window();
+}
+
+pub fn is_window_maximized(window: &Window) -> bool {
+    window.is_maximized()
+}
+
+/// Open macOS System Settings to the General pane (default web browser setting).
+pub fn open_default_apps_settings() -> bool {
+    std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.general").spawn().is_ok()
+}
+
+/// No-op on macOS (wry's WKWebView backend does not expose a canvas colour setter).
+pub fn set_default_background(_view: &WebView, _rgba: (u8, u8, u8, u8)) {}
+
+/// Pages follow the window, see [`apply_window_theme`].
+pub fn set_page_theme(_view: &WebView, _dark: bool) {}
+
+/// Switch the native `NSWindow` appearance between Dark Aqua and Aqua so the
+/// title bar and system surfaces match the active browser theme.
+pub fn apply_window_theme(window: &Window, colors: WindowThemeColors) {
+    let ptr = window.ns_window() as *const NSWindow;
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: static AppKit appearance name constants.
+    let name = unsafe { if colors.dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } };
+    let appearance = NSAppearance::appearanceNamed(name);
+    // SAFETY: `ns_window()` is the live `NSWindow` owned by tao on the main thread.
+    let ns_window = unsafe { &*ptr };
+    ns_window.setAppearance(appearance.as_deref());
+}
+
+pub fn configure_builder(builder: WebViewBuilder<'_>, options: EngineOptions) -> WebViewBuilder<'_> {
+    builder.with_incognito(options.is_private)
+}
+
+pub fn relate_to_chrome<'a>(builder: WebViewBuilder<'a>, _chrome: &WebView) -> WebViewBuilder<'a> {
+    builder
+}
+
+pub fn share_engine<'a>(builder: WebViewBuilder<'a>, _chrome: &WebView) -> WebViewBuilder<'a> {
+    builder
+}
+
+/// The engine drops the tooltip together with the `title` it came from.
+pub fn allow_tooltip(_view: &WebView, _allow: bool) {}
+
+/// Stop loading, also before the first page of the view.
+pub fn stop_loading(view: &WebView) {
+    // SAFETY: a live view, on the main thread.
+    unsafe { view.webview().stopLoading() };
+}
+
+/// The tab closed or went to sleep.
+pub fn let_go(view: WebView) {
+    drop(view);
+}
+
+/// Ask for the first page of a view again.
+pub fn load_again(view: &WebView, url: &str) -> wry::Result<()> {
+    view.load_url(url)
+}
+
+pub fn open_devtools(_view: &WebView) {}
+
+/// The page's script runs the command.
+pub fn edit(_view: &WebView, _command: &str) -> bool {
+    false
+}
+
+pub fn copy_text(_window: &Window, text: &str) -> bool {
+    write_text(text)
+}
+
+/// Empty the clipboard if it still holds `text`.
+pub fn clear_copied_text(_window: &Window, text: &str) {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    // SAFETY: a constant of AppKit.
+    let current = pasteboard.stringForType(unsafe { NSPasteboardTypeString });
+    if current.is_some_and(|current| current.to_string() == text) {
+        pasteboard.clearContents();
+    }
+}
+
+fn write_text(text: &str) -> bool {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // SAFETY: a constant of AppKit.
+    pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+}
+
+/// The engine's own menu, which pages show here, copies images by itself.
+pub fn copy_image(_view: &WebView, _url: &str, _page: &str) {}
+
+/// The engine's own menu pastes by itself.
+pub fn paste_from_menu(_view: &WebView) -> bool {
+    false
+}
+
+pub fn close_page_menu() {}
+
+pub type MenuText = Rc<dyn Fn(&str) -> String>;
+
+thread_local! {
+    static MENU_TEXT: RefCell<Option<MenuText>> = const { RefCell::new(None) };
+    /// Where the menu was opened, as shares of the width and height of the page.
+    static MENU_POINT: Cell<(f64, f64)> = const { Cell::new((0.0, 0.0)) };
+}
+
+/// Add "Copy image address" to the menu of the pages. AppKit asks the view before the menu
+/// opens; wry's class does not answer, so the answer is added to it, once.
+pub fn extend_page_menu(text: MenuText) {
+    static ADDED: std::sync::Once = std::sync::Once::new();
+    MENU_TEXT.with(|t| *t.borrow_mut() = Some(text));
+    ADDED.call_once(|| {
+        let class = std::ptr::from_ref::<AnyClass>(WryWebView::class()).cast_mut();
+        let open: unsafe extern "C-unwind" fn(&WryWebView, Sel, &NSMenu, &NSEvent) = will_open_menu;
+        let copy: unsafe extern "C-unwind" fn(&WryWebView, Sel, *mut AnyObject) = copy_image_address;
+        // SAFETY: the functions have the signatures that their type strings describe, and AppKit
+        // calls them on the main thread with live objects.
+        unsafe {
+            let open =
+                std::mem::transmute::<unsafe extern "C-unwind" fn(&WryWebView, Sel, &NSMenu, &NSEvent), Imp>(open);
+            let copy = std::mem::transmute::<unsafe extern "C-unwind" fn(&WryWebView, Sel, *mut AnyObject), Imp>(copy);
+            let _ = class_addMethod(class, sel!(willOpenMenu:withEvent:), open, c"v@:@@".as_ptr());
+            let _ = class_addMethod(class, sel!(copyImageAddress:), copy, c"v@:@".as_ptr());
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn will_open_menu(view: &WryWebView, _: Sel, menu: &NSMenu, event: &NSEvent) {
+    // SAFETY: every `NSView` has this method.
+    let _: () = unsafe { msg_send![super(view, WKWebView::class()), willOpenMenu: menu, withEvent: event] };
+    // The name WebKit gives to its "Copy Image".
+    let copy_image = NSString::from_str("WKMenuItemIdentifierCopyImage");
+    let Some(index) = menu.itemArray().iter().position(|item| item.identifier().is_some_and(|id| id == copy_image))
+    else {
+        return;
+    };
+    let (point, size) = (view.convertPoint_fromView(event.locationInWindow(), None), view.bounds().size);
+    let y = if view.isFlipped() { point.y } else { size.height - point.y };
+    MENU_POINT.set((point.x / size.width.max(1.0), y / size.height.max(1.0)));
+    let title = MENU_TEXT.with_borrow(|t| t.as_ref().map(|text| text("contextMenu.copyImageUrl"))).unwrap_or_default();
+    let item = NSMenuItem::new(view.mtm());
+    item.setTitle(&NSString::from_str(&title));
+    // SAFETY: the view answers to the action (see `extend_page_menu`) and outlives its menu.
+    unsafe {
+        item.setAction(Some(sel!(copyImageAddress:)));
+        item.setTarget(Some(view));
+    }
+    menu.insertItem_atIndex(&item, index as isize + 1);
+}
+
+unsafe extern "C-unwind" fn copy_image_address(view: &WryWebView, _: Sel, _sender: *mut AnyObject) {
+    let (x, y) = MENU_POINT.get();
+    let done: RcBlock<dyn Fn(*mut AnyObject, *mut NSError)> = RcBlock::new(|address: *mut AnyObject, _| {
+        // SAFETY: WebKit passes the result of the script, or null, for the duration of the block.
+        let address = unsafe { address.as_ref() }.and_then(|a| a.downcast_ref::<NSString>()).map(ToString::to_string);
+        if !address.is_some_and(|a| !a.is_empty() && write_text(&a)) {
+            tracing::warn!("could not copy the address of the image");
+        }
+    });
+    let script = NSString::from_str(&crate::page_scripts::image_address_at(x, y));
+    // SAFETY: a live view and a heap block, on the main thread.
+    unsafe { view.evaluateJavaScript_completionHandler(&script, Some(&done)) };
+}
+
+pub fn show_context_menu(menu: &muda::Menu, window: &Window, position: LogicalPosition<f64>) {
+    use muda::ContextMenu;
+    // SAFETY: `ns_view` is the live content view of our tao window.
+    unsafe {
+        menu.show_context_menu_for_nsview(window.ns_view() as _, Some(position.into()));
+    }
+}
+
+pub fn set_background(_view: &WebView, _background: bool, _can_suspend: bool) {
+    // WKWebView throttles hidden views automatically.
+}
+
+/// Not needed: see [`DRAWS_WHEN_MINIMIZED`].
+pub fn set_drawn(_view: &WebView, _drawn: bool) {}
+
+pub fn raise(_view: &WebView) {}
+
+pub fn place_under(_view: &WebView, _above: &WebView) {}
+
+pub fn open_path(path: &Path) -> bool {
+    std::process::Command::new("open").arg(path).spawn().is_ok()
+}
+
+/// Pointer position inside the window, in physical pixels.
+pub fn pointer_in_window(window: &Window) -> Option<(f64, f64)> {
+    let pointer = window.cursor_position().ok()?;
+    let origin = window.inner_position().ok()?;
+    Some((pointer.x - f64::from(origin.x), pointer.y - f64::from(origin.y)))
+}
+
+/// Give a view the keyboard focus.
+pub fn focus_view(view: &WebView) {
+    let _ = view.focus();
+}
+
+/// AppKit doesn't activate a window because a view in it asks for the keyboard.
+pub fn is_active(_window: &Window) -> bool {
+    true
+}
+
+/// AppKit remembers which view had the keyboard and gives it back by itself.
+/// Returns false when no view had it.
+pub fn refocus(window: &Window) -> bool {
+    // SAFETY: `ns_window` is the live NSWindow of our tao window, on the main thread.
+    let ns_window = unsafe { &*window.ns_window().cast::<NSWindow>() };
+    ns_window.firstResponder().is_some_and(|first| !std::ptr::addr_eq(&*first, ns_window))
+}
+
+pub fn reveal_path(path: &Path) -> bool {
+    std::process::Command::new("open").arg("-R").arg(path).spawn().is_ok()
+}
+
+/// The Keychain is not wired yet: the vault key stays in its private file.
+pub fn keyring() -> Option<&'static dyn crate::vault::Keyring> {
+    None
+}
+
+pub const ENGINE_DATABASES: &[&str] = &[];
+
+/// Give the memory this process freed back to the system. The system only asks for it when the
+/// whole Mac is short of memory.
+pub fn release_freed_memory() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
+    }
+    // SAFETY: a null zone means all of them, and a goal of zero as much as possible.
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+}
+
+/// Battery and charger, read when asked.
+pub fn system_power() -> PowerStatus {
+    match std::process::Command::new("/usr/bin/pmset").args(["-g", "batt"]).output() {
+        Ok(out) => PowerStatus::from_pmset(&String::from_utf8_lossy(&out.stdout)),
+        Err(e) => {
+            tracing::debug!("could not read the battery: {e}");
+            PowerStatus::default()
+        }
+    }
+}
+
+/// IOKit reports every change: no timer.
+pub const POWER_EVENTS: bool = true;
+
+type PowerCallback = Rc<dyn Fn()>;
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPSNotificationCreateRunLoopSource(
+        callback: extern "C" fn(*mut c_void),
+        context: *mut c_void,
+    ) -> Option<NonNull<CFRunLoopSource>>;
+}
+
+/// Tells when the charger or the charge changes, while it lives.
+pub struct PowerWatch {
+    source: Option<CFRetained<CFRunLoopSource>>,
+    /// Where the callback finds what to call; the box must not move.
+    _on_change: Box<PowerCallback>,
+}
+
+impl PowerWatch {
+    pub fn start(_window: &Window, on_change: Rc<dyn Fn()>) -> Self {
+        extern "C" fn changed(context: *mut c_void) {
+            // SAFETY: the box of the watch, which removes the source before it goes away. Both
+            // happen on the main thread, whose run loop makes this call.
+            let on_change = unsafe { &*context.cast::<PowerCallback>() };
+            on_change();
+        }
+        let on_change = Box::new(on_change);
+        let context = std::ptr::from_ref(&*on_change).cast_mut().cast();
+        // SAFETY: a "Create" function: the caller owns the source it returns.
+        let source = unsafe { IOPSNotificationCreateRunLoopSource(changed, context) }
+            // SAFETY: as above.
+            .map(|source| unsafe { CFRetained::from_raw(source) });
+        if let (Some(run_loop), Some(source)) = (CFRunLoop::main(), &source) {
+            // SAFETY: the name of a mode, a constant of the system.
+            run_loop.add_source(Some(source), unsafe { kCFRunLoopCommonModes });
+        }
+        Self { source, _on_change: on_change }
+    }
+}
+
+impl Drop for PowerWatch {
+    fn drop(&mut self) {
+        if let Some(source) = &self.source {
+            source.invalidate();
+        }
+    }
+}
+
+/// Default to dark theme preference on macOS.
+pub fn system_prefers_dark() -> bool {
+    true
+}
+
+/// Open the system folder panel. It stays above every window, so it needs none of ours.
+pub fn pick_folder(_window: &Window, initial: Option<&Path>) -> Option<PathBuf> {
+    MainThreadMarker::new()?;
+    // SAFETY: on the main thread. The panel is missing when the system can't start it, for example
+    // after an update replaced the program.
+    let panel: Option<Retained<NSOpenPanel>> = unsafe { msg_send![NSOpenPanel::class(), openPanel] };
+    let panel = panel?;
+    panel.setCanChooseFiles(false);
+    panel.setCanChooseDirectories(true);
+    panel.setCanCreateDirectories(true);
+    run_panel(&panel, initial)
+}
+
+/// Open the system save panel, which asks before it replaces a file.
+pub fn pick_save_file(_window: &Window, default_dir: Option<&Path>, suggested_name: &str) -> Option<PathBuf> {
+    MainThreadMarker::new()?;
+    // SAFETY: as in `pick_folder`.
+    let panel: Option<Retained<NSSavePanel>> = unsafe { msg_send![NSSavePanel::class(), savePanel] };
+    let panel = panel?;
+    panel.setCanCreateDirectories(true);
+    if !suggested_name.is_empty() {
+        panel.setNameFieldStringValue(&NSString::from_str(suggested_name));
+    }
+    run_panel(&panel, default_dir)
+}
+
+/// Show a panel and wait. `None` when the user gives up.
+fn run_panel(panel: &NSSavePanel, dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = dir.filter(|p| p.exists()).and_then(Path::to_str) {
+        panel.setDirectoryURL(Some(&NSURL::fileURLWithPath(&NSString::from_str(dir))));
+    }
+    if panel.runModal() != NSModalResponseOK {
+        return None;
+    }
+    Some(PathBuf::from(panel.URL()?.path()?.to_string()))
+}
+
+pub fn window_hwnd_raw(_window: &Window) -> isize {
+    0
+}
+
+pub fn pick_save_file_off_thread(
+    _hwnd_raw: isize,
+    _default_dir: Option<PathBuf>,
+    _suggested_name: String,
+) -> Option<PathBuf> {
+    None
+}
+
+pub fn complete_blob_download(_token: u64, _chosen_path: Option<PathBuf>) {}
+
+/// On-demand per-tab renderer memory estimate in MiB (not exposed by WKWebView).
+pub fn tab_memory_mb(_view: &WebView) -> Option<f32> {
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Content blocker (WKContentRuleListStore)
+// ---------------------------------------------------------------------------
+
+struct MacTabEntry {
+    view: Weak<WKWebView>,
+    manager: Weak<WKUserContentController>,
+    filter_active: Rc<dyn Fn(&str) -> bool>,
+    attached: Cell<bool>,
+}
+
+#[derive(Default)]
+struct MacFilterState {
+    /// One set of rules, in as many lists as WebKit's limit asks for.
+    rule_lists: Vec<Retained<WKContentRuleList>>,
+    /// Identifier of the rules in use or being prepared.
+    wanted: Option<String>,
+    tabs: Vec<MacTabEntry>,
+}
+
+impl MacFilterState {
+    fn prune(&mut self) {
+        self.tabs.retain(|t| t.view.load().is_some() && t.manager.load().is_some());
+    }
+
+    fn current_url(view: &WKWebView) -> String {
+        // SAFETY: called on the main thread on a live WKWebView.
+        unsafe { view.URL() }.and_then(|u| u.absoluteString()).map(|s| s.to_string()).unwrap_or_default()
+    }
+
+    fn apply(&self, entry: &MacTabEntry, page_url: &str) {
+        if self.rule_lists.is_empty() {
+            return;
+        }
+        let Some(manager) = entry.manager.load() else { return };
+        let want = (entry.filter_active)(page_url);
+        if want == entry.attached.get() {
+            return;
+        }
+        for list in &self.rule_lists {
+            // SAFETY: `manager` and `list` are live main-thread Objective-C objects.
+            unsafe {
+                if want {
+                    manager.addContentRuleList(list);
+                } else {
+                    manager.removeContentRuleList(list);
+                }
+            }
+        }
+        entry.attached.set(want);
+    }
+
+    /// Swap the lists on every tab.
+    fn replace(&mut self, lists: Vec<Retained<WKContentRuleList>>) {
+        self.prune();
+        for entry in &self.tabs {
+            if entry.attached.replace(false)
+                && let Some(manager) = entry.manager.load()
+            {
+                for old in &self.rule_lists {
+                    // SAFETY: `manager` and `old` are live main-thread Objective-C objects.
+                    unsafe { manager.removeContentRuleList(old) };
+                }
+            }
+        }
+        self.rule_lists = lists;
+        self.apply_all();
+    }
+
+    fn apply_all(&self) {
+        for entry in &self.tabs {
+            let url = entry.view.load().map(|v| Self::current_url(&v)).unwrap_or_default();
+            self.apply(entry, &url);
+        }
+    }
+}
+
+type SharedState = Rc<RefCell<MacFilterState>>;
+
+/// One load, from the lookup in WebKit's store to the compiled lists.
+struct RuleLoad {
+    state: SharedState,
+    store: Retained<WKContentRuleListStore>,
+    rules: NativeFilter,
+    /// What was asked for: differs from `rules.identifier` after a fallback.
+    wanted: String,
+    /// Lists that are ready.
+    lists: Vec<Retained<WKContentRuleList>>,
+    /// Lists still to compile, the last one next.
+    left: Vec<String>,
+}
+
+thread_local! {
+    /// Loads whose rules are being converted on another thread.
+    static PENDING_LOADS: RefCell<HashMap<u64, RuleLoad>> = RefCell::default();
+    static NEXT_LOAD_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+impl RuleLoad {
+    /// False once other settings or lists replaced these.
+    fn is_current(&self) -> bool {
+        self.state.borrow().wanted.as_ref() == Some(&self.wanted)
+    }
+
+    fn install(self) {
+        if self.is_current() {
+            if !self.lists.is_empty() {
+                remove_stale_lists(&self.store, self.rules);
+            }
+            self.state.borrow_mut().replace(self.lists);
+        }
+    }
+
+    /// Look for the list after the ones that were found.
+    fn look_up(self) {
+        let name = NSString::from_str(&self.rules.list_name(self.lists.len()));
+        let store = self.store.clone();
+        let load = Cell::new(Some(self));
+        let handler: RcBlock<dyn Fn(*mut WKContentRuleList, *mut NSError)> =
+            RcBlock::new(move |list: *mut WKContentRuleList, _err: *mut NSError| {
+                let Some(mut load) = load.take().filter(RuleLoad::is_current) else { return };
+                // SAFETY: WebKit invokes this completion block on the main thread
+                // with an autoreleased (non-owning) `WKContentRuleList*` or null.
+                if let Some(list) = unsafe { Retained::retain(list) } {
+                    load.lists.push(list);
+                    load.look_up();
+                } else if load.lists.is_empty() {
+                    // Cache miss (first run or updated rule list): convert and compile.
+                    load.convert();
+                } else {
+                    tracing::debug!("{} content rule list(s) loaded from cache", load.lists.len());
+                    load.install();
+                }
+            });
+        // SAFETY: valid store, identifier and heap block on the main thread.
+        unsafe { store.lookUpContentRuleListForIdentifier_completionHandler(Some(&name), Some(&*handler)) };
+    }
+
+    /// Convert the rules on a disposable thread (the full lists take a while), then compile.
+    fn convert(self) {
+        let rules = self.rules.clone();
+        let id = NEXT_LOAD_ID.with(|n| n.replace(n.get().wrapping_add(1)));
+        PENDING_LOADS.with(|m| m.borrow_mut().insert(id, self));
+        let spawned = std::thread::Builder::new().name("filter-compile".into()).spawn(move || {
+            let started = std::time::Instant::now();
+            let lists = rules.to_lists();
+            tracing::debug!("content blocker rules converted in {:?}", started.elapsed());
+            DispatchQueue::main().exec_async(move || {
+                let Some(mut load) = PENDING_LOADS.with(|m| m.borrow_mut().remove(&id)) else { return };
+                if load.is_current() {
+                    load.left = lists;
+                    load.compile();
+                }
+            });
+        });
+        if let Err(e) = spawned {
+            tracing::error!("the content blocker could not be prepared: {e}");
+            PENDING_LOADS.with(|m| m.borrow_mut().remove(&id));
+        }
+    }
+
+    /// Compile and store the lists one after the other: each needs a lot of memory for a moment.
+    /// The first one comes last, so finding it later means that all of them are there.
+    fn compile(mut self) {
+        // Without any list there is nothing to block.
+        let Some(json) = self.left.pop() else { return self.install() };
+        let name = NSString::from_str(&self.rules.list_name(self.left.len()));
+        let encoded = NSString::from_str(&json);
+        drop(json);
+        let store = self.store.clone();
+        let load = Cell::new(Some(self));
+        let handler: RcBlock<dyn Fn(*mut WKContentRuleList, *mut NSError)> =
+            RcBlock::new(move |compiled: *mut WKContentRuleList, err: *mut NSError| {
+                let Some(mut load) = load.take() else { return };
+                // SAFETY: WebKit invokes this completion block on the main thread.
+                if let Some(list) = unsafe { Retained::retain(compiled) } {
+                    load.lists.push(list);
+                    if load.left.is_empty() {
+                        tracing::info!("content blocker compiled and cached, {} list(s)", load.lists.len());
+                    }
+                    if load.is_current() {
+                        load.compile();
+                    }
+                    return;
+                }
+                // SAFETY: `err` is either null or a valid `NSError*` for the
+                // duration of the completion handler.
+                if let Some(err_ref) = unsafe { err.as_ref() } {
+                    tracing::error!("the content blocker could not be compiled: {}", err_ref.localizedDescription());
+                } else {
+                    tracing::error!("the content blocker could not be compiled");
+                }
+                // One bad downloaded list must not leave the blocker without the built-in rules.
+                if load.is_current()
+                    && let Some(rules) = load.rules.without_lists()
+                {
+                    start_filter_load(load.state, rules, load.wanted);
+                }
+            });
+        // SAFETY: valid store, identifier, JSON string and heap block on the main thread.
+        unsafe {
+            store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+                Some(&name),
+                Some(&encoded),
+                Some(&*handler),
+            );
+        }
+    }
+}
+
+/// Delete the lists compiled from older rules.
+fn remove_stale_lists(store: &Retained<WKContentRuleListStore>, keep: NativeFilter) {
+    let owner = store.clone();
+    let handler: RcBlock<dyn Fn(*mut NSArray<NSString>)> = RcBlock::new(move |ids: *mut NSArray<NSString>| {
+        // SAFETY: WebKit passes a valid array (or null) for the duration of the block.
+        let Some(ids) = (unsafe { ids.as_ref() }) else { return };
+        for id in ids {
+            if !keep.owns_list(&id.to_string()) {
+                let done: RcBlock<dyn Fn(*mut NSError)> = RcBlock::new(|_err: *mut NSError| {});
+                // SAFETY: valid store, identifier and heap block on the main thread.
+                unsafe { owner.removeContentRuleListForIdentifier_completionHandler(Some(&id), Some(&*done)) };
+            }
+        }
+    });
+    // SAFETY: valid store and heap block on the main thread.
+    unsafe { store.getAvailableContentRuleListIdentifiers(Some(&*handler)) };
+}
+
+fn start_filter_load(state: SharedState, rules: NativeFilter, wanted: String) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        tracing::warn!("content rule list load skipped: not on main thread");
+        return;
+    };
+    // SAFETY: called on the main thread (witnessed by `mtm`).
+    let store = match &rules.store_dir {
+        Some(dir) => {
+            let _ = crate::owner_only::create_dir(dir);
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
+            unsafe { WKContentRuleListStore::storeWithURL(Some(&url), mtm) }
+        }
+        None => unsafe { WKContentRuleListStore::defaultStore(mtm) },
+    };
+    let Some(store) = store else {
+        tracing::warn!("WebKit gave no store for the content rules");
+        return;
+    };
+    RuleLoad { state, store, rules, wanted, lists: Vec::new(), left: Vec::new() }.look_up();
+}
+
+pub struct Engine {
+    filter: SharedState,
+    rules: NativeFilterFn,
+}
+
+impl Engine {
+    pub fn new(chrome: &WebView, _paths: &Paths, _downloads: DownloadHooks, rules: NativeFilterFn) -> Self {
+        super::macos_loads::report_failures(chrome);
+        Self { filter: Rc::default(), rules }
+    }
+
+    /// Load the list for the current settings, unless it is the one in use.
+    fn ensure_filter_loaded(&self) {
+        let Some(rules) = (self.rules)() else { return };
+        let mut state = self.filter.borrow_mut();
+        if state.wanted.as_ref() == Some(&rules.identifier) {
+            return;
+        }
+        let wanted = rules.identifier.clone();
+        state.wanted = Some(wanted.clone());
+        drop(state);
+        start_filter_load(Rc::clone(&self.filter), rules, wanted);
+    }
+
+    /// No-op on macOS (window signals come from tao / JS shortcut listeners).
+    pub fn set_window_signal_handler(&self, _handler: Rc<dyn Fn(WindowEventSignal)>) {}
+
+    /// WebKit's menu is the system's own on macOS.
+    pub fn attach_menu(&self, _view: &WebView, _signal: Rc<dyn Fn(TabSignal)>) {}
+
+    pub fn attach_tab(&self, view: &WebView, hooks: TabHooks) {
+        extend_page_menu(Rc::clone(&hooks.text));
+        let wv = view.webview();
+        let wk_ref: &WKWebView = &wv;
+        super::macos_loads::watch(wk_ref, &hooks);
+        let manager = view.manager();
+        let initial_url = MacFilterState::current_url(wk_ref);
+        let entry = MacTabEntry {
+            view: Weak::new(wk_ref),
+            manager: Weak::from_retained(&manager),
+            filter_active: Rc::clone(&hooks.filter_active),
+            attached: Cell::new(false),
+        };
+        {
+            let mut state = self.filter.borrow_mut();
+            state.prune();
+            state.tabs.push(entry);
+            if let Some(entry) = state.tabs.last() {
+                state.apply(entry, &initial_url);
+            }
+        }
+        if (hooks.filter_active)("") || (hooks.filter_active)(&initial_url) {
+            self.ensure_filter_loaded();
+        }
+    }
+
+    /// WKWebView has no API to change the headers of the requests a page makes.
+    pub fn set_privacy_policy(&self, _policy: PrivacyRequestPolicy) {}
+
+    pub fn refresh_filters(&self) {
+        let wanted = {
+            let mut state = self.filter.borrow_mut();
+            state.prune();
+            state.apply_all();
+            state.tabs.iter().any(|entry| {
+                let url = entry.view.load().map(|v| MacFilterState::current_url(&v)).unwrap_or_default();
+                (entry.filter_active)("") || (entry.filter_active)(&url)
+            })
+        };
+        if wanted {
+            self.ensure_filter_loaded();
+        }
+    }
+
+    pub fn set_muted(&self, _view: &WebView, _muted: bool) {}
+
+    /// WKWebView only offers "clear everything" through wry.
+    pub fn clear_data(&self, chrome: &WebView, kinds: ClearKinds, done: Box<dyn FnOnce(bool) + Send>) {
+        if !kinds.cache && !kinds.cookies {
+            done(true);
+            return;
+        }
+        done(chrome.clear_all_browsing_data().is_ok());
+    }
+}
